@@ -262,3 +262,29 @@ pool waits. It is not a total delivery deadline. Timeouts count as transient
 failures and use the rule's existing retry policy. The override applies to
 automatic forwarding and redriving that rule. Manual replays use the client
 default.
+
+## Sign forwarded webhooks
+
+Set `"signing_secret": "${env:HOOKSCOPE_FORWARD_BILLING_SIGNING_KEY}"` in a
+file-backed or stored rule and provide the shared key in the HookScope process
+environment. Give the receiving service the same key and use a key dedicated to
+that receiver. Omit the field or set it to `null` to leave the rule unsigned.
+A missing or empty key fails the delivery before an HTTP request is sent.
+
+Each send, retry, and rule redrive signs the exact outgoing bytes. This works
+for raw bodies, transformed JSON, and Slack-format payloads. HookScope sends
+`X-HookScope-Signature: t=<unix-seconds>,v1=<hex-digest>`. The digest is
+HMAC-SHA256 with the UTF-8 key over the ASCII timestamp, a period, and the raw
+request body, in that order.
+
+To verify, parse the timestamp and digest from the header, reject timestamps
+outside your receiver's freshness window, and compute the expected digest
+before parsing or re-encoding the body. Use a constant-time comparison such
+as Python's `hmac.compare_digest`. Handle duplicate deliveries separately,
+since a valid request can be repeated within the freshness window.
+
+Configure the final HTTPS URL directly. Signed forwards do not follow
+redirects and omit target response bodies and transport error details from
+their results. Request previews show a redacted signature without resolving
+the key. Rule definitions, history and exports contain the environment
+reference. Manual replay does not add an outbound signature.

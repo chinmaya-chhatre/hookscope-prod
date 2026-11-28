@@ -23,6 +23,8 @@ DROPPED_HEADERS = {"host", "content-length", "connection", "transfer-encoding", 
 # Never re-sent to another host, even from events stored before these were redacted.
 DROPPED_HEADERS |= {"authorization", "proxy-authorization", "cookie", "set-cookie"}
 REPLAY_HEADER = "X-HookScope-Replay"
+FORWARD_SIGNATURE_HEADER = "X-HookScope-Signature"
+DROPPED_HEADERS.add(FORWARD_SIGNATURE_HEADER.lower())
 MAX_RESPONSE_CHARS = 2000
 
 
@@ -70,6 +72,7 @@ def replay_event(
     validate_target(target_url)
     headers = replay_headers(event) if headers is None else headers
     request = client.build_request("POST", target_url, content=body_bytes(event), headers=headers)
+    request.headers.pop(FORWARD_SIGNATURE_HEADER, None)
     return send_replay_request(request, client, target_url)
 
 
@@ -79,7 +82,7 @@ def send_replay_request(
     """Send an already prepared request and record the usual replay outcome."""
     started = time.perf_counter()
     try:
-        # A redirect could carry a custom credential to a different receiver.
+        # A redirect could carry a credential or signature to a different receiver.
         if sensitive:
             response = client.send(request, follow_redirects=False, auth=None)
         else:

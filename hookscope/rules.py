@@ -44,6 +44,7 @@ other rules' deliveries for the same event.
 from __future__ import annotations
 
 import heapq
+import hmac
 import json
 import os
 import re
@@ -57,6 +58,7 @@ import httpx
 from .predicates import matches_where, validate_where
 from .providers import PROVIDERS
 from .replay import (
+    FORWARD_SIGNATURE_HEADER,
     REPLAY_HEADER,
     InvalidTargetError,
     ReplayResult,
@@ -77,7 +79,7 @@ MAX_BACKOFF_SECONDS = 3600.0
 MIN_FORWARD_TIMEOUT_SECONDS = 0.001
 MAX_FORWARD_TIMEOUT_SECONDS = 120.0
 HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-HEADER_ENV = re.compile(r"\$\{env:(HOOKSCOPE_FORWARD_[A-Z0-9_]+)\}")
+FORWARD_ENV = re.compile(r"\$\{env:(HOOKSCOPE_FORWARD_[A-Z0-9_]+)\}")
 RESERVED_HEADERS = {
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "te",
     "trailer", "upgrade", "expect", "proxy-authorization", "proxy-authenticate",
@@ -150,6 +152,7 @@ class ForwardRule:
     enabled: bool = True
     headers: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float | None = None
+    signing_secret: str | None = None
 
     def matches(self, event: dict) -> bool:
         if not self.enabled or event["verification"] not in FORWARDABLE_STATUSES:
@@ -173,6 +176,7 @@ class ForwardRule:
             **({"enabled": False} if not self.enabled else {}),
             **({"headers": dict(self.headers)} if self.headers else {}),
             **({"timeout_seconds": self.timeout_seconds} if self.timeout_seconds is not None else {}),
+            **({"signing_secret": self.signing_secret} if self.signing_secret is not None else {}),
         }
 
 
@@ -266,11 +270,17 @@ def parse_rules(data: object) -> list[ForwardRule]:
             or not MIN_FORWARD_TIMEOUT_SECONDS <= timeout <= MAX_FORWARD_TIMEOUT_SECONDS
         ):
             raise InvalidRuleError(f"rule '{name}': timeout_seconds must be a number between 0.001 and 120")
+        signing_secret = raw.get("signing_secret")
+        if signing_secret is not None and (
+            not isinstance(signing_secret, str) or FORWARD_ENV.fullmatch(signing_secret) is None
+        ):
+            raise InvalidRuleError(f"rule '{name}': signing_secret must use ${{env:HOOKSCOPE_FORWARD_NAME}}")
         rules.append(
             ForwardRule(
                 name, target_url, source, tuple(event_types), fmt, transform, retry, where, enabled,
                 headers=headers,
                 timeout_seconds=float(timeout) if timeout is not None else None,
+                signing_secret=signing_secret,
             )
         )
     return rules
@@ -295,7 +305,7 @@ def parse_forward_headers(raw: object) -> dict[str, str]:
             raise InvalidRuleError("custom header values must be HTTP-safe ASCII strings")
         if value != value.strip(" \t"):
             raise InvalidRuleError("custom header values cannot start or end with whitespace")
-        if "${" in HEADER_ENV.sub("", value):
+        if "${" in FORWARD_ENV.sub("", value):
             raise InvalidRuleError("header references must use ${env:HOOKSCOPE_FORWARD_NAME}")
         headers[lower] = value
     return headers
@@ -308,7 +318,7 @@ def _resolve_forward_headers(templates: dict[str, str]) -> dict[str, str]:
             raise InvalidRuleError("custom header environment value is missing or invalid")
         return value
 
-    resolved = {name: HEADER_ENV.sub(lookup, value) for name, value in templates.items()}
+    resolved = {name: FORWARD_ENV.sub(lookup, value) for name, value in templates.items()}
     if any(value != value.strip(" \t") for value in resolved.values()):
         raise InvalidRuleError("custom header values cannot start or end with whitespace")
     return resolved
@@ -370,7 +380,9 @@ def forward_event(event: dict, rule: ForwardRule, client: httpx.Client) -> Repla
         request = forward_request(event, rule, client)
     except InvalidRuleError as exc:
         return ReplayResult(rule.target_url, None, 0, error=str(exc))
-    return send_replay_request(request, client, rule.target_url, sensitive=bool(rule.headers))
+    return send_replay_request(
+        request, client, rule.target_url, sensitive=bool(rule.headers or rule.signing_secret)
+    )
 
 
 def forward_request(
@@ -403,9 +415,29 @@ def forward_request(
     extensions = None
     if rule.timeout_seconds is not None:
         extensions = {"timeout": httpx.Timeout(rule.timeout_seconds).as_dict()}
-    return client.build_request(
+    request = client.build_request(
         "POST", rule.target_url, content=body_bytes(new_event), headers=headers, extensions=extensions
     )
+    request.headers.pop(FORWARD_SIGNATURE_HEADER, None)
+    if rule.signing_secret is not None:
+        request.headers[FORWARD_SIGNATURE_HEADER] = (
+            "[redacted]" if preview else _forward_signature(rule.signing_secret, request.content)
+        )
+    return request
+
+
+def _forward_signature(reference: str, body: bytes) -> str:
+    match = FORWARD_ENV.fullmatch(reference)
+    secret = os.environ.get(match[1]) if match else None
+    if not secret:
+        raise InvalidRuleError("forward signing secret is missing or invalid")
+    try:
+        key = secret.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidRuleError("forward signing secret is missing or invalid") from None
+    timestamp = str(int(time.time()))
+    digest = hmac.digest(key, timestamp.encode("ascii") + b"." + body, "sha256").hex()
+    return f"t={timestamp},v1={digest}"
 
 
 def _pass_on_request_id(headers: dict[str, str], event: dict) -> None:

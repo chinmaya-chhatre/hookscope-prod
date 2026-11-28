@@ -25,7 +25,7 @@ from .curl import build_curl, redacted_headers
 from .diagnostics import Delivery, diagnose
 from .errors import ApiError
 from .providers import PROVIDERS, delivery_id, verify
-from .replay import InvalidTargetError, ReplayResult, replay_event
+from .replay import FORWARD_SIGNATURE_HEADER, InvalidTargetError, ReplayResult, replay_event
 from .retention import Purger, RetentionPolicy
 from .rules import (
     ForwardRule,
@@ -940,7 +940,9 @@ def create_app(
             body_text = raw.decode("utf-8")
         except UnicodeDecodeError:
             body_text = None
-        sensitive = {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+        sensitive = {
+            "authorization", "proxy-authorization", "cookie", "set-cookie", FORWARD_SIGNATURE_HEADER.lower(),
+        }
         sensitive.update(name.lower() for name in rule.headers)
         hidden = [name for name in prepared.headers if name.lower() in sensitive]
         headers = [

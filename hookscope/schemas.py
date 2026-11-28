@@ -178,6 +178,9 @@ class RetryPolicyOut(BaseModel):
 
 
 class RuleOut(BaseModel):
+    signing_secret: str | None = Field(
+        default=None, description="Environment reference for outbound signing."
+    )
     timeout_seconds: float | None = Field(
         default=None,
         ge=0.001,
@@ -199,6 +202,8 @@ class RuleOut(BaseModel):
     def serialize_rule(self, handler):
         """Omit default values introduced after the original response contract."""
         data = handler(self)
+        if self.signing_secret is None:
+            data.pop("signing_secret", None)
         if self.timeout_seconds is None:
             data.pop("timeout_seconds", None)
         if not self.headers:
