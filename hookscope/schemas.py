@@ -118,6 +118,9 @@ class SlackChallengeOut(BaseModel):
 
 class EventOut(BaseModel):
     id: int
+    delivery_id: str | None = Field(
+        default=None, description="Provider-supplied delivery ID, if available at capture time."
+    )
     source: str = Field(examples=["github"])
     received_at: str = Field(description="UTC time of receipt, ISO 8601.")
     headers: dict[str, str] = Field(description="Request headers; credential headers are `[redacted]`.")

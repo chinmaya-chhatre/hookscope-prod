@@ -65,7 +65,9 @@ def test_a_database_from_before_diagnoses_is_migrated(tmp_path):
         )
     store = EventStore(path)
     assert store.get(1)["diagnosis"] is None  # the old row is still there, with nothing explained
-    new_id = store.add("github", {}, "{}", "invalid", "new", diagnosis=DIAGNOSIS)
+    assert store.get(1)["delivery_id"] is None
+    new_id = store.add("github", {}, "{}", "invalid", "new", diagnosis=DIAGNOSIS, delivery_id="guid-2")
+    assert store.get(new_id)["delivery_id"] == "guid-2"
     assert store.get(new_id)["diagnosis"] == DIAGNOSIS and store.count() == 2
 
 

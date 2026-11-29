@@ -341,6 +341,7 @@ def create_app(
         """Verify, store and forward one delivery; shared by the real endpoint and the provider test."""
         result = verify(source, body, headers, secrets.get(source), url=url)
         diagnosis = diagnose(Delivery(source, body, headers, secrets.get(source), url, result))
+        provider_delivery_id = delivery_id(source, headers, body)
         event_id = store.add(
             source=source,
             headers=headers,
@@ -350,6 +351,7 @@ def create_app(
             reason=result.reason,
             request_id=rid,
             diagnosis=diagnosis.to_dict() if diagnosis else None,
+            delivery_id=provider_delivery_id,
         )
         log.log(
             logging.WARNING if result.rejected else logging.INFO,
@@ -360,7 +362,7 @@ def create_app(
                 "verification": result.status,
                 "reason": result.reason or None,
                 "cause": diagnosis.cause if diagnosis else None,
-                "delivery_id": delivery_id(source, headers, body),
+                "delivery_id": provider_delivery_id,
                 "bytes": len(body),
             },
         )

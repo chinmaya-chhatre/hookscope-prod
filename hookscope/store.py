@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS events (
     -- X-Request-ID the sender supplied, or the one HookScope generated for the request.
     request_id    TEXT,
     -- Why a rejected delivery failed: JSON {"cause", "message", "fix"}, null when it was not rejected.
-    diagnosis     TEXT
+    diagnosis     TEXT,
+    delivery_id   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rules (
@@ -227,6 +228,7 @@ class EventStore:
         raw_body: bytes | None = None,
         request_id: str | None = None,
         diagnosis: dict[str, str] | None = None,
+        delivery_id: str | None = None,
     ) -> int:
         """Store an event. Pass ``raw_body`` (the bytes as received) so that bodies which
         are not valid UTF-8 can later be replayed and forwarded byte for byte."""
@@ -240,8 +242,8 @@ class EventStore:
             cur = conn.execute(
                 "INSERT INTO events "
                 "(source, received_at, headers, body, verification, reason, body_base64, request_id, "
-                "diagnosis) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "diagnosis, delivery_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     source,
                     _now(),
@@ -252,6 +254,7 @@ class EventStore:
                     body_base64,
                     request_id,
                     json.dumps(diagnosis) if diagnosis else None,
+                    delivery_id,
                 ),
             )
             return int(cur.lastrowid)
@@ -453,6 +456,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN request_id TEXT")
     if "diagnosis" not in event_columns:
         conn.execute("ALTER TABLE events ADD COLUMN diagnosis TEXT")
+    if "delivery_id" not in event_columns:
+        conn.execute("ALTER TABLE events ADD COLUMN delivery_id TEXT")
 
 
 # Headers that carry the sender's credentials for *some* service. HookScope authenticates

@@ -230,7 +230,12 @@ def delivery_id(source: str, headers: Mapping[str, str], body: bytes) -> str | N
         value = payload.get(provider.delivery_id_key) if isinstance(payload, dict) else None
     if not isinstance(value, str) or not value.strip():
         return None
-    return value.strip()[:MAX_DELIVERY_ID]
+    value = value.strip()[:MAX_DELIVERY_ID]
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
 
 
 def get(source: str) -> Provider | None:

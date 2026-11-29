@@ -35,6 +35,14 @@ def import_ndjson(path: str, source: str) -> int:
             request_id = event.get("request_id")
             if request_id is not None and not isinstance(request_id, str):
                 raise ValueError("invalid request_id")
+            delivery_id = event.get("delivery_id")
+            if delivery_id is not None:
+                if not isinstance(delivery_id, str):
+                    raise ValueError("invalid delivery_id")
+                try:
+                    delivery_id.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise ValueError("invalid delivery_id") from None
             diagnosis = event.get("diagnosis")
             if diagnosis is not None and (
                 not isinstance(diagnosis, dict)
@@ -44,7 +52,7 @@ def import_ndjson(path: str, source: str) -> int:
             rows.append((
                 event["source"], event["received_at"], json.dumps(redact_headers(headers)),
                 event["body"], event["verification"], event["reason"], encoded, request_id,
-                json.dumps(diagnosis) if diagnosis is not None else None,
+                json.dumps(diagnosis) if diagnosis is not None else None, delivery_id,
             ))
         except (ValueError, KeyError, TypeError) as error:
             raise ValueError(f"line {number}: {error}") from error
@@ -53,7 +61,7 @@ def import_ndjson(path: str, source: str) -> int:
         connection.executemany(
             "INSERT INTO events "
             "(source, received_at, headers, body, verification, reason, body_base64, "
-            "request_id, diagnosis) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "request_id, diagnosis, delivery_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
     return len(rows)

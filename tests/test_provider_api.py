@@ -66,6 +66,26 @@ def test_the_delivery_id_reaches_the_log(client, caplog):
     assert received["stripe"].delivery_id == "evt_9"
 
 
+@pytest.mark.parametrize(
+    ("source", "headers", "body", "status", "expected"),
+    [
+        ("github", {"X-GitHub-Delivery": "guid-1"}, b"{}", 401, "guid-1"),
+        ("stripe", {}, b'{"id":"evt_9"}', 202, "evt_9"),
+        ("shopify", {"X-Shopify-Webhook-Id": "shop-1"}, b"{}", 202, "shop-1"),
+        ("svix", {"Svix-Id": "msg_1"}, b"{}", 202, "msg_1"),
+        ("generic", {"Svix-Id": "ignored"}, b'{"id":"ignored"}', 202, None),
+        ("stripe", {}, br'{"id":"\ud800"}', 202, None),
+    ],
+)
+def test_provider_delivery_id_is_stored_and_exposed(client, source, headers, body, status, expected):
+    response = client.post(f"/hooks/{source}", content=body, headers=headers)
+    assert response.status_code == status
+    event_id = response.json()["id"]
+    event = client.get(f"/api/events/{event_id}").json()
+    assert event["delivery_id"] == expected
+    assert client.get("/api/events").json()[0]["delivery_id"] == expected
+
+
 # ------------------------------------------------------------------------------ send a test
 
 
