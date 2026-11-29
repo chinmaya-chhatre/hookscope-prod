@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS events (
     request_id    TEXT,
     -- Why a rejected delivery failed: JSON {"cause", "message", "fix"}, null when it was not rejected.
     diagnosis     TEXT,
-    delivery_id   TEXT
+    delivery_id   TEXT,
+    duplicate_of  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS rules (
@@ -94,6 +95,7 @@ class EventStore:
             # the mode it actually set, which differs when the filesystem cannot do WAL.
             self.journal_mode = conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0].lower()
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
             _migrate(conn)
 
     @contextmanager
@@ -231,7 +233,11 @@ class EventStore:
         delivery_id: str | None = None,
     ) -> int:
         """Store an event. Pass ``raw_body`` (the bytes as received) so that bodies which
-        are not valid UTF-8 can later be replayed and forwarded byte for byte."""
+        are not valid UTF-8 can later be replayed and forwarded byte for byte.
+
+        Accepted captures with a provider ID record the first retained match's original ID.
+        The lookup and insert run in one SQLite write statement, including across processes.
+        """
         body_base64 = None
         if raw_body is not None:
             try:
@@ -242,8 +248,11 @@ class EventStore:
             cur = conn.execute(
                 "INSERT INTO events "
                 "(source, received_at, headers, body, verification, reason, body_base64, request_id, "
-                "diagnosis, delivery_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "diagnosis, delivery_id, duplicate_of) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "(SELECT COALESCE(duplicate_of, id) FROM events "
+                "WHERE source = ? AND delivery_id = ? AND verification = ? "
+                "AND verification IN ('valid', 'no_secret') ORDER BY id LIMIT 1))",
                 (
                     source,
                     _now(),
@@ -255,6 +264,9 @@ class EventStore:
                     request_id,
                     json.dumps(diagnosis) if diagnosis else None,
                     delivery_id,
+                    source,
+                    delivery_id,
+                    verification,
                 ),
             )
             return int(cur.lastrowid)
@@ -458,6 +470,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN diagnosis TEXT")
     if "delivery_id" not in event_columns:
         conn.execute("ALTER TABLE events ADD COLUMN delivery_id TEXT")
+    if "duplicate_of" not in event_columns:
+        conn.execute("ALTER TABLE events ADD COLUMN duplicate_of INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS events_delivery_lookup "
+        "ON events(source, delivery_id, verification, id) WHERE delivery_id IS NOT NULL"
+    )
 
 
 # Headers that carry the sender's credentials for *some* service. HookScope authenticates

@@ -121,6 +121,9 @@ class EventOut(BaseModel):
     delivery_id: str | None = Field(
         default=None, description="Provider-supplied delivery ID, if available at capture time."
     )
+    duplicate_of: int | None = Field(
+        default=None, description="Original capture ID for a duplicate delivery, otherwise null."
+    )
     source: str = Field(examples=["github"])
     received_at: str = Field(description="UTC time of receipt, ISO 8601.")
     headers: dict[str, str] = Field(description="Request headers; credential headers are `[redacted]`.")

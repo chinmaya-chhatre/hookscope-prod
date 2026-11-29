@@ -371,7 +371,8 @@ def create_app(
             # Slack's endpoint verification handshake: echo the challenge, never forward it.
             return JSONResponse({"challenge": challenge}, status_code=200)
         # Forward after responding so a slow target never delays the provider's delivery.
-        to_forward = matching_rules(store.get(event_id), rules)
+        event = store.get(event_id)
+        to_forward = matching_rules(event, rules) if event and event["duplicate_of"] is None else []
         if to_forward:
             background.add_task(run_forwards, event_id, to_forward)
         # Runs after forwarding, and keeps at least the newest event, so this one survives.
