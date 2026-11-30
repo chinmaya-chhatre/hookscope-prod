@@ -170,7 +170,10 @@ file and point `HOOKSCOPE_RULES` at it:
 - Only accepted events (`valid` or `no_secret`) are forwarded; rejected deliveries never are.
 - Forwarding runs after HookScope has answered the provider, so a slow target never
   delays the delivery. The receive response lists the matched rules in `forwarded_to`.
-- Each forward carries the original body and headers plus `X-HookScope-Forward: <rule name>`.
+- Each forward includes `X-HookScope-Forward: <rule name>` and `X-HookScope-Event-Id`, the stored capture ID.
+  The event ID is the same across rules, automatic retries and manual re-sends of that capture.
+  HookScope sets the header itself, replacing any sender-supplied value. Targets that receive
+  events from several HookScope databases should include the instance in their deduplication key.
   Results (status code, latency, error) are available from `GET /api/events/{id}/forwards`,
   and `GET /api/rules` shows the loaded rules.
 - The dashboard lists each event's forward attempts (rule, target, status, latency) and

@@ -71,6 +71,7 @@ from .store import body_bytes
 from .transform import InvalidTransformError, apply_transform, validate_mapping
 
 FORWARD_HEADER = "X-HookScope-Forward"
+FORWARD_EVENT_ID_HEADER = "X-HookScope-Event-Id"
 FORWARDABLE_STATUSES = {"valid", "no_secret"}
 FORMATS = ("raw", "slack")
 RETRYABLE_STATUS_CODES = {408, 425, 429}
@@ -84,6 +85,7 @@ RESERVED_HEADERS = {
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "te",
     "trailer", "upgrade", "expect", "proxy-authorization", "proxy-authenticate",
     "proxy-connection", "x-request-id", REPLAY_HEADER.lower(), FORWARD_HEADER.lower(),
+    FORWARD_EVENT_ID_HEADER.lower(),
 }
 
 
@@ -404,6 +406,9 @@ def forward_request(
         new_event = event
         headers = replay_headers(event)
         headers.pop(REPLAY_HEADER, None)
+        headers = {
+            name: value for name, value in headers.items() if name.lower() != FORWARD_EVENT_ID_HEADER.lower()
+        }
         headers[FORWARD_HEADER] = rule.name
     _pass_on_request_id(headers, event)
     if rule.headers:
@@ -418,6 +423,7 @@ def forward_request(
     request = client.build_request(
         "POST", rule.target_url, content=body_bytes(new_event), headers=headers, extensions=extensions
     )
+    request.headers[FORWARD_EVENT_ID_HEADER] = str(event["id"])
     request.headers.pop(FORWARD_SIGNATURE_HEADER, None)
     if rule.signing_secret is not None:
         request.headers[FORWARD_SIGNATURE_HEADER] = (

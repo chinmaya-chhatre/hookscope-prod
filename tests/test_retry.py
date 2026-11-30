@@ -28,10 +28,12 @@ class Script:
     def __init__(self, **scripts: list):
         self.scripts = {f"http://{host}.test/": list(steps) for host, steps in scripts.items()}
         self.calls: list[str] = []
+        self.event_ids: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.calls.append(url)
+        self.event_ids.append(request.headers.get("x-hookscope-event-id", ""))
         steps = self.scripts[url]
         step = steps.pop(0) if len(steps) > 1 else steps[0]
         if isinstance(step, Exception):
@@ -78,6 +80,12 @@ def test_transient_failures_are_retried_with_exponential_backoff(tmp_path):
 
     assert _forwards(client, event_id) == [("a", 1, 503), ("a", 2, None), ("a", 3, 500), ("a", 4, 200)]
     assert clock.sleeps == [2.0, 4.0, 8.0]
+    assert script.event_ids == [str(event_id)] * 4
+
+    assert client.post(f"/api/events/{event_id}/forwards/a/resend").status_code == 200
+    other_id = client.post("/hooks/generic", content=b"{}").json()["id"]
+    assert other_id != event_id
+    assert script.event_ids == [str(event_id)] * 5 + [str(other_id)]
 
 
 def test_retries_stop_after_the_last_attempt(tmp_path):

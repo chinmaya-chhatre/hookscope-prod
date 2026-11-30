@@ -14,7 +14,11 @@ RULE = {"name": "custom", "target_url": "https://receiver.test/hook"}
 EVENT = {
     "id": 1,
     "source": "generic",
-    "headers": {"X-Integration": "incoming", "Content-Type": "application/json"},
+    "headers": {
+        "X-Integration": "incoming",
+        "Content-Type": "application/json",
+        "x-HOOKSCOPE-event-ID": "sender-value",
+    },
     "body": '{"amount": 42}',
     "verification": "valid",
     "received_at": "2026-01-01T00:00:00+00:00",
@@ -30,7 +34,9 @@ def test_headers_override_on_each_forward(mode, monkeypatch):
         seen.append(request)
         return httpx.Response(200, text=request.headers["authorization"])
 
-    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
+    with httpx.Client(
+        headers={"X-HookScope-Event-Id": "client-default"}, transport=httpx.MockTransport(receive)
+    ) as http:
         for value in ("synthetic-one", "synthetic-two"):
             monkeypatch.setenv(TOKEN, value)
             result = forward_event(EVENT, rule, http)
@@ -39,6 +45,7 @@ def test_headers_override_on_each_forward(mode, monkeypatch):
     assert [r.headers["authorization"] for r in seen] == ["Bearer synthetic-one", "Bearer synthetic-two"]
     assert all(r.headers.get_list("x-integration") == ["out"] for r in seen)
     assert all(r.headers["x-hookscope-forward"] == "custom" for r in seen)
+    assert all(r.headers.get_list("x-hookscope-event-id") == ["1"] for r in seen)
     assert rule.to_dict()["headers"]["authorization"] == TEMPLATE
     if not mode:
         assert seen[0].content == EVENT["body"].encode()
@@ -67,6 +74,7 @@ def test_bad_environment_value_never_sends(value, monkeypatch):
 @pytest.mark.parametrize("headers", [
     None, [], {"X-Multi": 1}, {"X Invalid": "ok"}, {"Host": "other.test"},
     {"Content-Length": "0"}, {"X-HookScope-Forward": "spoof"}, {"X-Request-ID": "spoof"},
+    {"x-HookScope-event-ID": "spoof"},
     {"X-Key": "x", "x-key": "y"}, {"X-Key": "value\n"}, {"X-Key": " space"},
     {"Authorization": "${env:AWS_SECRET_ACCESS_KEY}"}, {"Authorization": "${env:HOOKSCOPE_FORWARD_}"},
 ])
@@ -101,6 +109,7 @@ def test_preview_export_and_history_contain_no_resolved_values(tmp_path, monkeyp
         preview = client.post(preview_url, json={"rule": "custom"})
         assert preview.status_code == 200
         assert ["x-key", "[redacted]"] in preview.json()["request"]["headers"]
+        assert ["x-hookscope-event-id", str(event)] in preview.json()["request"]["headers"]
         assert TEMPLATE not in preview.text
         monkeypatch.setenv(TOKEN, "synthetic-secret")
         for path in ("/api/rules", "/api/rules/export", "/api/rule-history", "/rules"):
