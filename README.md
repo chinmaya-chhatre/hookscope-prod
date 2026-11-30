@@ -53,6 +53,8 @@ a replayed request. HookScope makes each of those visible.
   forwards when a retained capture has the same source, delivery ID and accepted verification status.
   A rejected delivery or one without a provider ID cannot claim a match. A repeat can still reference a
   purged original while another matching capture remains. Manual replay remains available.
+  The dashboard labels repeats with **Duplicate of #ID** in the list and event details. Select
+  **Duplicates only** to narrow the list alongside the other filters.
   `/api/events` filters with `source`,
   `verification`, `q` (case-insensitive text in the body or headers) and `since` / `until`
   (ISO dates or datetimes, UTC unless an offset is given; a date-only `until` covers the whole day).

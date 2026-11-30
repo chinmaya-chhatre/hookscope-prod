@@ -79,3 +79,43 @@ def test_paging_keeps_filters(client, store):
     newest = re.search(r'<a href="([^"]+)">&larr; Newest events', page).group(1).replace("&amp;", "&")
     assert "source=github" in newest and "before_id" not in newest
 
+
+def test_duplicate_badge_in_list_and_event_detail(client, store):
+    original = store.add("github", {}, "{}", "valid", "", delivery_id="repeat")
+    duplicate = store.add("github", {}, "{}", "valid", "", delivery_id="repeat")
+    badge = f'<span class="badge">Duplicate of #{original}</span>'
+    assert client.get("/").text.count(badge) == 1
+    assert badge in client.get(f"/events/{duplicate}").text
+    assert badge not in client.get(f"/events/{original}").text
+
+    store.purge(keep_last=1)
+    assert badge in client.get(f"/events/{duplicate}").text
+
+
+def test_duplicate_filter_composes_with_source_search_and_paging(client, store):
+    duplicate_ids = []
+    for i in range(7):
+        store.add("github", {}, "match", "valid", "", delivery_id=f"job-{i}")
+        duplicate_ids.append(store.add("github", {}, "match", "valid", "", delivery_id=f"job-{i}"))
+    for source, body in [("stripe", "match"), ("github", "other")]:
+        for _ in range(2):
+            store.add(source, {}, body, "valid", "", delivery_id=f"{source}-{body}")
+
+    _fill(store, 8, source="github")
+    html = client.get("/", params={"source": "github", "q": "match", "duplicates_only": "true"}).text
+    newest_first = list(reversed(duplicate_ids))
+    assert _shown(html) == newest_first[:5]
+    assert 'name="duplicates_only" value="true" checked' in html
+    assert '<a href="/?q=match&amp;duplicates_only=true&amp;source=stripe"' in html
+    assert '<a href="/?source=github">clear</a>' in html
+    older = client.get(_older_link(html)).text
+    assert _shown(older) == newest_first[5:]
+    assert "duplicates_only=true&amp;source=github" in older
+
+
+def test_duplicate_filter_empty_result(client, store):
+    _fill(store, 3)
+    response = client.get("/", params={"duplicates_only": "true"})
+    assert response.status_code == 200
+    assert _shown(response.text) == []
+    assert "No events match these filters." in response.text

@@ -1015,6 +1015,7 @@ def create_app(
         until: ShortText = None,
         verification: ShortText = None,
         before_id: BeforeId = None,
+        duplicates_only: bool = False,
     ) -> HTMLResponse:
         # Empty form fields arrive as "", which means "no filter".
         filters = {"q": q or None, "since": since or None, "until": until or None,
@@ -1024,7 +1025,11 @@ def create_app(
         try:
             # One extra row says whether an older page exists.
             events = store.list(
-                limit=DASHBOARD_PAGE_SIZE + 1, source=source, before_id=before_id, **filters
+                limit=DASHBOARD_PAGE_SIZE + 1,
+                source=source,
+                before_id=before_id,
+                duplicates_only=duplicates_only,
+                **filters,
             )
             if len(events) > DASHBOARD_PAGE_SIZE:
                 events = events[:DASHBOARD_PAGE_SIZE]
@@ -1033,6 +1038,9 @@ def create_app(
             filter_error = "Dates must look like 2026-10-08 (or a full ISO datetime)."
             events = []
         decorate_events(events)
+        active_filters = {key: value for key, value in filters.items() if value}
+        if duplicates_only:
+            active_filters["duplicates_only"] = "true"
         return TEMPLATES.TemplateResponse(
             request,
             "index.html",
@@ -1040,7 +1048,7 @@ def create_app(
                 "events": events,
                 "sources": sorted(PROVIDERS),
                 "active": source,
-                "filters": {k: v for k, v in filters.items() if v},
+                "filters": active_filters,
                 "filter_error": filter_error,
                 "older_id": older_id,
                 "paged": before_id is not None,

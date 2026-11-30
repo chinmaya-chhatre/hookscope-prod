@@ -3,6 +3,7 @@
       <strong>#{{ e.id }}</strong>
       <span>{{ e.source }}</span>
       <span class="badge {{ e.verification }}">{{ e.verification }}</span>
+      {% if e.duplicate_of is not none %}<span class="badge">Duplicate of #{{ e.duplicate_of }}</span>{% endif %}
       <span class="muted">{{ e.received_at }}</span>
       {% if e.reason %}<span class="muted">{{ e.reason }}</span>{% endif %}
       {% if e.diagnosis %}<span class="muted cause">{{ e.diagnosis.cause }}</span>{% endif %}

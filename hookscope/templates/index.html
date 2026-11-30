@@ -32,6 +32,9 @@
         {% for v in verifications %}<option value="{{ v }}" {{ 'selected' if filters.verification == v }}>{{ v }}</option>{% endfor %}
       </select>
     </label>
+    <label>Duplicates only
+      <input type="checkbox" name="duplicates_only" value="true"{{ ' checked' if filters.duplicates_only }}>
+    </label>
     <button type="submit">Filter</button>
     {% if filters %}<a href="/{{ '?source=' ~ active if active }}">clear</a>{% endif %}
   </form>

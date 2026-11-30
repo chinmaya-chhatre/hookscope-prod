@@ -300,6 +300,8 @@ class EventStore:
         until: str | None = None,
         verification: str | None = None,
         before_id: int | None = None,
+        *,
+        duplicates_only: bool = False,
     ) -> list[dict]:
         """Newest events first, optionally filtered.
 
@@ -321,6 +323,8 @@ class EventStore:
         if verification:
             conditions.append("verification = ?")
             params.append(verification)
+        if duplicates_only:
+            conditions.append("duplicate_of IS NOT NULL")
         if q:
             pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             conditions.append("(body LIKE ? ESCAPE '\\' OR headers LIKE ? ESCAPE '\\')")
