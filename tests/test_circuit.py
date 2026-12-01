@@ -36,6 +36,7 @@ def test_only_one_probe_can_run_and_a_failed_probe_restarts_cooldown():
         result = workers.submit(circuit.send, TARGET, probe)
         try:
             assert probe_started.wait(timeout=5)
+            assert circuit.snapshot([TARGET]) == {TARGET: "half_open"}
             assert circuit.send(TARGET, failure).error == CIRCUIT_OPEN_ERROR
             other = "https://other.test/webhook"
             assert circuit.send(other, lambda: ReplayResult(other, 200, 1)).ok
@@ -96,3 +97,57 @@ def test_rule_retries_and_manual_resend_share_the_target_circuit(tmp_path):
             assert client.post(resend).json()["status_code"] == 200
             assert client.post(resend).json()["status_code"] == 200
             assert requests[-2:] == ["first", "first"]
+
+
+def test_dashboard_and_metrics_report_shared_circuit_without_sending(tmp_path):
+    now = 0
+    calls = []
+    target = TARGET + "?token=sample-private-value"
+    other = "https://other.test/webhook"
+
+    def send(request):
+        calls.append(request.url)
+        return httpx.Response(503 if len(calls) <= 5 else 200)
+
+    rules = [
+        ForwardRule("first", target),
+        ForwardRule("second", target, enabled=False),
+        ForwardRule("other", other, enabled=False),
+    ]
+
+    with httpx.Client(transport=httpx.MockTransport(send)) as http:
+        app = create_app(
+            store=EventStore(str(tmp_path / "events.db")),
+            secrets={},
+            http_client=http,
+            rules=rules,
+            clock=lambda: now,
+            admin_password="",
+        )
+        with TestClient(app) as client:
+            def check_state(current):
+                page = client.get("/rules").text
+                metrics = client.get("/metrics").text
+                assert "# TYPE hookscope_forward_circuit_state gauge" in metrics
+                assert "sample-private-value" not in metrics
+                for rule, expected in (("first", current), ("second", current), ("other", "closed")):
+                    card = page.split(f'data-rule-name="{rule}"', 1)[1].split("</details>", 1)[0]
+                    assert f'data-circuit-state="{expected}"' in card
+                    for state in ("closed", "open", "half_open"):
+                        sample = f'hookscope_forward_circuit_state{{rule="{rule}",state="{state}"}}'
+                        assert f"{sample} {int(state == expected)}" in metrics.splitlines()
+
+            check_state("closed")
+            assert not calls
+            for _ in range(5):
+                assert client.post("/hooks/generic", content=b"{}").status_code < 300
+
+            check_state("open")
+            now += 30
+            check_state("half_open")
+            check_state("half_open")
+            assert len(calls) == 5
+
+            assert client.post("/hooks/generic", content=b"{}").status_code < 300
+            check_state("closed")
+            assert len(calls) == 6

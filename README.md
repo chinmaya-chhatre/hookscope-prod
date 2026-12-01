@@ -322,9 +322,16 @@ before putting them in the rules file.
 | `hookscope_signature_failures_total` | counter | `source`, `cause` (the diagnosis: `missing_signature`, `wrong_provider`, `stale_timestamp`, `secret_whitespace`, `body_reencoded`, ..., `unexplained`, or `undiagnosed` for events stored before diagnoses existed) |
 | `hookscope_forward_attempts_total` | counter | `rule`, `outcome` (`success` = 2xx, else `failure`) |
 | `hookscope_dead_letters` | gauge | none |
+| `hookscope_forward_circuit_state` | gauge | `rule`, `state` (`closed`, `open`, `half_open`) |
 | `hookscope_info` | gauge | `version` |
 
-Counts are read from SQLite on each scrape, so they survive restarts. Every known
+Circuit state is process-local and resets on restart. The rules dashboard shows the same
+state for rules sharing a target. The gauge emits 1 for the current state and 0 for
+the other two states per effective rule, including paused ones. It uses rule names
+without exposing target URLs. Half-open includes both an eligible probe and a
+probe in progress. Viewing the dashboard or scraping metrics never sends a probe.
+
+Delivery and forward counts are read from SQLite on each scrape, so they survive restarts. Every known
 source/status pair is exported even at 0, so rates and alerts work from the start:
 
 ```yaml

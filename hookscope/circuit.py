@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from threading import Lock
 
@@ -11,6 +11,7 @@ from .replay import ReplayResult
 CIRCUIT_OPEN_ERROR = "forwarding circuit is open"
 FAILURE_THRESHOLD = 5
 COOLDOWN_SECONDS = 30
+CIRCUIT_STATES = ("closed", "open", "half_open")
 
 
 @dataclass
@@ -28,6 +29,21 @@ class CircuitBreaker:
         self._is_failure = is_failure
         self._lock = Lock()
         self._targets: dict[str, _TargetState] = {}
+
+    def snapshot(self, targets: Iterable[str]) -> dict[str, str]:
+        """Read state for the requested targets without creating entries or claiming probes."""
+        with self._lock:
+            now = self._clock()
+            states = {}
+            for target in targets:
+                state = self._targets.get(target)
+                if state is None or state.retry_at is None:
+                    states[target] = "closed"
+                elif now < state.retry_at and not state.probing:
+                    states[target] = "open"
+                else:
+                    states[target] = "half_open"
+            return states
 
     def send(self, target: str, request: Callable[[], ReplayResult]) -> ReplayResult:
         """Allow one probe after cooldown and keep network calls outside the lock."""

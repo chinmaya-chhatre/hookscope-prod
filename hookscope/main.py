@@ -480,7 +480,14 @@ def create_app(
         summary="Prometheus metrics",
     )
     def prometheus_metrics() -> Response:
-        body = metrics.render(store, sources=PROVIDERS, dead_letters=len(dead_letters()))
+        snapshot = rules
+        states = circuit.snapshot(rule.target_url for rule in snapshot)
+        body = metrics.render(
+            store,
+            sources=PROVIDERS,
+            dead_letters=len(dead_letters()),
+            circuit_states={rule.name: states[rule.target_url] for rule in snapshot},
+        )
         return Response(body, media_type=metrics.CONTENT_TYPE)
 
     @app.get(
@@ -976,10 +983,12 @@ def create_app(
     def rules_page(request: Request, edit: str | None = None) -> HTMLResponse:
         # A single reference keeps the rendered page consistent during API updates.
         snapshot = rules
+        states = circuit.snapshot(rule.target_url for rule in snapshot)
         entries = [
             {
                 "definition": rule.to_dict(),
                 "enabled": rule.enabled,
+                "circuit_state": states[rule.target_url],
                 "management": (
                     "application" if explicit_rules else "file" if rule.name in file_rule_names else "stored"
                 ),

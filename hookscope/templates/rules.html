@@ -23,6 +23,8 @@
   <p class="muted">{{ rule_entries | length }} effective rules in this process. Reload to see changes.</p>
   <p class="muted">Viewing it sends no webhooks and changes no rules.
     Importing or saving activates rules for subsequent events.</p>
+  <p class="muted">Rules sharing a target show the same circuit state in this process.
+    Half-open means a probe is eligible or already in progress.</p>
   {% if not rule_entries %}
     <p class="muted">No forwarding rules configured. Load a rules file or create a stored rule through the API.</p>
   {% endif %}
@@ -35,6 +37,8 @@
       <span class="badge {{ 'rule-enabled' if entry.enabled else 'rule-paused' }}">{{ 'Enabled' if entry.enabled else 'Paused' }}</span>
       <span class="muted">{% if entry.management == 'file' %}File (read-only){% elif entry.management == 'application' %}Application (read-only){% else %}Stored{% endif %}</span>
       <span class="rule-target">Target: {{ rule.target_url }}</span>
+      <span class="badge" data-circuit-state="{{ entry.circuit_state }}">Circuit:
+        {{ entry.circuit_state | replace('_', '-') }}</span>
     </summary>
     <div class="rule-meta">
       <p>Source: <strong>{{ rule.source or 'any' }}</strong>.

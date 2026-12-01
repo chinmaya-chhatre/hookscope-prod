@@ -7,9 +7,10 @@ stored events are deleted, which Prometheus treats as a counter reset.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from . import __version__
+from .circuit import CIRCUIT_STATES
 from .store import EventStore
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -30,7 +31,12 @@ def _family(name: str, kind: str, help_text: str, samples: Iterable[tuple[str, i
     return lines
 
 
-def render(store: EventStore, sources: Iterable[str], dead_letters: int) -> str:
+def render(
+    store: EventStore,
+    sources: Iterable[str],
+    dead_letters: int,
+    circuit_states: Mapping[str, str] | None = None,
+) -> str:
     """All HookScope metrics. Every known source/status pair is listed, even at 0,
     so rate() and alerts work from the first delivery."""
     deliveries = {(source, status): 0 for source in sources for status in VERIFICATION_STATUSES}
@@ -72,5 +78,15 @@ def render(store: EventStore, sources: Iterable[str], dead_letters: int) -> str:
         "gauge",
         "Forwards that exhausted their retries and are waiting for a manual re-send.",
         [("", dead_letters)],
+    )
+    lines += _family(
+        "hookscope_forward_circuit_state",
+        "gauge",
+        "Process-local forwarding circuit state by effective rule (1 for the current state).",
+        [
+            (_labels(rule=rule, state=state), int(state == current))
+            for rule, current in sorted((circuit_states or {}).items())
+            for state in CIRCUIT_STATES
+        ],
     )
     return "\n".join(lines) + "\n"
