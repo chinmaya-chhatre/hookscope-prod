@@ -181,6 +181,20 @@ file and point `HOOKSCOPE_RULES` at it:
 
 An invalid rules file stops HookScope at startup with a message naming the bad rule.
 
+#### Circuit breaker for forwarding targets
+
+After five consecutive transient failures to the same target URL, HookScope pauses
+rule forwards to that URL for 30 seconds. Connection failures and HTTP 408, 425,
+429 and 5xx responses count. A non-transient response resets the failure count.
+Rules using the same target URL share the circuit, including manual rule re-sends.
+
+The first eligible forward after the cooldown is the probe. Other forwards stay
+blocked while it runs. A transient probe failure starts a new cooldown. Any other
+response closes the circuit and still uses the normal delivery status handling.
+A blocked forward makes no network request and appears in dead letters for manual
+re-send. Circuit state is kept in memory per application process and resets on
+restart. Direct replay to a supplied URL uses the replay endpoint independently.
+
 #### Retrying failed forwards
 
 By default each forward is attempted once. Give a rule a `retry` policy to re-send

@@ -55,6 +55,7 @@ from pathlib import Path
 
 import httpx
 
+from .circuit import CIRCUIT_OPEN_ERROR, CircuitBreaker
 from .predicates import matches_where, validate_where
 from .providers import PROVIDERS
 from .replay import (
@@ -122,7 +123,7 @@ def status_is_retryable(status: int | None) -> bool:
 
 def is_retryable(result: ReplayResult) -> bool:
     """Transient failures worth another try: no response, 408/425/429 or a server error."""
-    return status_is_retryable(result.status_code)
+    return result.error != CIRCUIT_OPEN_ERROR and status_is_retryable(result.status_code)
 
 
 def is_dead_letter(forward: dict, rule: ForwardRule | None) -> bool:
@@ -135,7 +136,7 @@ def is_dead_letter(forward: dict, rule: ForwardRule | None) -> bool:
     status = forward["status_code"]
     if status is not None and 200 <= status < 300:
         return False
-    if rule is None or not status_is_retryable(status):
+    if rule is None or forward.get("error") == CIRCUIT_OPEN_ERROR or not status_is_retryable(status):
         return True
     return forward["attempt"] >= rule.retry.attempts
 
@@ -376,15 +377,21 @@ def matching_rules(event: dict, rules: Iterable[ForwardRule]) -> list[ForwardRul
     return [rule for rule in rules if rule.matches(event)]
 
 
-def forward_event(event: dict, rule: ForwardRule, client: httpx.Client) -> ReplayResult:
+def forward_event(
+    event: dict, rule: ForwardRule, client: httpx.Client, *, circuit: CircuitBreaker | None = None
+) -> ReplayResult:
     """POST the event to the rule's target with its original headers (or a Slack/transformed body)."""
     try:
         request = forward_request(event, rule, client)
     except InvalidRuleError as exc:
         return ReplayResult(rule.target_url, None, 0, error=str(exc))
-    return send_replay_request(
-        request, client, rule.target_url, sensitive=bool(rule.headers or rule.signing_secret)
-    )
+
+    def send() -> ReplayResult:
+        return send_replay_request(
+            request, client, rule.target_url, sensitive=bool(rule.headers or rule.signing_secret)
+        )
+
+    return send() if circuit is None else circuit.send(rule.target_url, send)
 
 
 def forward_request(
@@ -453,7 +460,7 @@ def _pass_on_request_id(headers: dict[str, str], event: dict) -> None:
 
 
 def forward_attempts(
-    event: dict, rule: ForwardRule, client: httpx.Client
+    event: dict, rule: ForwardRule, client: httpx.Client, *, circuit: CircuitBreaker | None = None
 ) -> Iterator[tuple[int, ReplayResult, float | None]]:
     """Forward the event lazily, one attempt per ``next()``, following the rule's retry policy.
 
@@ -461,7 +468,7 @@ def forward_attempts(
     next attempt, or None when there is none (success, permanent failure, or out of attempts).
     """
     for attempt in range(1, rule.retry.attempts + 1):
-        result = forward_event(event, rule, client)
+        result = forward_event(event, rule, client, circuit=circuit)
         if attempt == rule.retry.attempts or not is_retryable(result):
             yield attempt, result, None
             return
@@ -475,6 +482,8 @@ def deliver(
     record: Callable[[ForwardRule, int, ReplayResult], None],
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    *,
+    circuit: CircuitBreaker | None = None,
 ) -> None:
     """Forward an event to every rule, interleaving retries.
 
@@ -483,7 +492,7 @@ def deliver(
     """
     now = clock()
     queue = [
-        (now, index, rule, forward_attempts(event, rule, client))
+        (now, index, rule, forward_attempts(event, rule, client, circuit=circuit))
         for index, rule in enumerate(rules) if rule.enabled
     ]
     heapq.heapify(queue)
