@@ -56,6 +56,7 @@ from pathlib import Path
 import httpx
 
 from .circuit import CIRCUIT_OPEN_ERROR, CircuitBreaker
+from .limits import LIMIT_ERRORS, ForwardLimits
 from .predicates import matches_where, validate_where
 from .providers import PROVIDERS
 from .replay import (
@@ -123,7 +124,11 @@ def status_is_retryable(status: int | None) -> bool:
 
 def is_retryable(result: ReplayResult) -> bool:
     """Transient failures worth another try: no response, 408/425/429 or a server error."""
-    return result.error != CIRCUIT_OPEN_ERROR and status_is_retryable(result.status_code)
+    return (
+        result.error not in LIMIT_ERRORS
+        and result.error != CIRCUIT_OPEN_ERROR
+        and status_is_retryable(result.status_code)
+    )
 
 
 def is_dead_letter(forward: dict, rule: ForwardRule | None) -> bool:
@@ -136,7 +141,12 @@ def is_dead_letter(forward: dict, rule: ForwardRule | None) -> bool:
     status = forward["status_code"]
     if status is not None and 200 <= status < 300:
         return False
-    if rule is None or forward.get("error") == CIRCUIT_OPEN_ERROR or not status_is_retryable(status):
+    if (
+        rule is None
+        or forward.get("error") in LIMIT_ERRORS
+        or forward.get("error") == CIRCUIT_OPEN_ERROR
+        or not status_is_retryable(status)
+    ):
         return True
     return forward["attempt"] >= rule.retry.attempts
 
@@ -156,6 +166,9 @@ class ForwardRule:
     headers: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float | None = None
     signing_secret: str | None = None
+    rate_per_second: float | None = None
+    burst: int = 1
+    max_concurrency: int | None = None
 
     def matches(self, event: dict) -> bool:
         if not self.enabled or event["verification"] not in FORWARDABLE_STATUSES:
@@ -180,6 +193,9 @@ class ForwardRule:
             **({"headers": dict(self.headers)} if self.headers else {}),
             **({"timeout_seconds": self.timeout_seconds} if self.timeout_seconds is not None else {}),
             **({"signing_secret": self.signing_secret} if self.signing_secret is not None else {}),
+            **({"rate_per_second": self.rate_per_second} if self.rate_per_second is not None else {}),
+            **({"burst": self.burst} if self.burst != 1 else {}),
+            **({"max_concurrency": self.max_concurrency} if self.max_concurrency is not None else {}),
         }
 
 
@@ -278,12 +294,28 @@ def parse_rules(data: object) -> list[ForwardRule]:
             not isinstance(signing_secret, str) or FORWARD_ENV.fullmatch(signing_secret) is None
         ):
             raise InvalidRuleError(f"rule '{name}': signing_secret must use ${{env:HOOKSCOPE_FORWARD_NAME}}")
+        rate = raw.get("rate_per_second")
+        if rate is not None and (type(rate) not in (int, float) or not 0.001 <= rate <= 10000):
+            raise InvalidRuleError(f"rule '{name}': rate_per_second must be a number from 0.001 to 10000")
+        burst = raw.get("burst", 1)
+        if type(burst) is not int or not 1 <= burst <= 10000:
+            raise InvalidRuleError(f"rule '{name}': burst must be an integer from 1 to 10000")
+        if "burst" in raw and rate is None:
+            raise InvalidRuleError(f"rule '{name}': burst requires rate_per_second")
+        max_concurrency = raw.get("max_concurrency")
+        if max_concurrency is not None and (
+            type(max_concurrency) is not int or not 1 <= max_concurrency <= 10000
+        ):
+            raise InvalidRuleError(f"rule '{name}': max_concurrency must be an integer from 1 to 10000")
         rules.append(
             ForwardRule(
                 name, target_url, source, tuple(event_types), fmt, transform, retry, where, enabled,
                 headers=headers,
                 timeout_seconds=float(timeout) if timeout is not None else None,
                 signing_secret=signing_secret,
+                rate_per_second=float(rate) if rate is not None else None,
+                burst=burst,
+                max_concurrency=max_concurrency,
             )
         )
     return rules
@@ -378,7 +410,12 @@ def matching_rules(event: dict, rules: Iterable[ForwardRule]) -> list[ForwardRul
 
 
 def forward_event(
-    event: dict, rule: ForwardRule, client: httpx.Client, *, circuit: CircuitBreaker | None = None
+    event: dict,
+    rule: ForwardRule,
+    client: httpx.Client,
+    *,
+    circuit: CircuitBreaker | None = None,
+    limits: ForwardLimits | None = None,
 ) -> ReplayResult:
     """POST the event to the rule's target with its original headers (or a Slack/transformed body)."""
     try:
@@ -391,7 +428,15 @@ def forward_event(
             request, client, rule.target_url, sensitive=bool(rule.headers or rule.signing_secret)
         )
 
-    return send() if circuit is None else circuit.send(rule.target_url, send)
+    def send_with_circuit() -> ReplayResult:
+        return send() if circuit is None else circuit.send(rule.target_url, send)
+
+    if limits is None:
+        return send_with_circuit()
+    with limits.admit(rule.name, rule.rate_per_second, rule.burst, rule.max_concurrency) as rejection:
+        if rejection is not None:
+            return ReplayResult(rule.target_url, None, 0, error=rejection)
+        return send_with_circuit()
 
 
 def forward_request(
@@ -460,7 +505,12 @@ def _pass_on_request_id(headers: dict[str, str], event: dict) -> None:
 
 
 def forward_attempts(
-    event: dict, rule: ForwardRule, client: httpx.Client, *, circuit: CircuitBreaker | None = None
+    event: dict,
+    rule: ForwardRule,
+    client: httpx.Client,
+    *,
+    circuit: CircuitBreaker | None = None,
+    limits: ForwardLimits | None = None,
 ) -> Iterator[tuple[int, ReplayResult, float | None]]:
     """Forward the event lazily, one attempt per ``next()``, following the rule's retry policy.
 
@@ -468,7 +518,7 @@ def forward_attempts(
     next attempt, or None when there is none (success, permanent failure, or out of attempts).
     """
     for attempt in range(1, rule.retry.attempts + 1):
-        result = forward_event(event, rule, client, circuit=circuit)
+        result = forward_event(event, rule, client, circuit=circuit, limits=limits)
         if attempt == rule.retry.attempts or not is_retryable(result):
             yield attempt, result, None
             return
@@ -484,6 +534,7 @@ def deliver(
     clock: Callable[[], float] = time.monotonic,
     *,
     circuit: CircuitBreaker | None = None,
+    limits: ForwardLimits | None = None,
 ) -> None:
     """Forward an event to every rule, interleaving retries.
 
@@ -492,7 +543,7 @@ def deliver(
     """
     now = clock()
     queue = [
-        (now, index, rule, forward_attempts(event, rule, client, circuit=circuit))
+        (now, index, rule, forward_attempts(event, rule, client, circuit=circuit, limits=limits))
         for index, rule in enumerate(rules) if rule.enabled
     ]
     heapq.heapify(queue)

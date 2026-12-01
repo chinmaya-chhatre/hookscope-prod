@@ -288,3 +288,35 @@ redirects and omit target response bodies and transport error details from
 their results. Request previews show a redacted signature without resolving
 the key. Rule definitions, history and exports contain the environment
 reference. Manual replay does not add an outbound signature.
+
+## Limit forwarding traffic
+
+Set `rate_per_second` to refill a token bucket and `burst` to control the
+number of tokens it can hold. For example, this rule admits up to four
+attempts in an initial burst and refills at two tokens per second:
+
+```json
+{
+  "name": "billing",
+  "target_url": "https://receiver.example/webhooks",
+  "rate_per_second": 2,
+  "burst": 4,
+  "max_concurrency": 2
+}
+```
+
+The rate accepts numbers from 0.001 to 10000. Burst and concurrency accept
+integers from 1 to 10000. Burst requires a rate and defaults to one.
+Omit either limit to leave that dimension unrestricted.
+
+The limits apply by rule name in each HookScope process. Automatic attempts,
+including retries, and manual rule re-sends share them. A slot covers one
+attempt and is released before any retry backoff. A full concurrency limit
+rejects the attempt before spending a token. An admitted attempt spends a
+token even if the target's circuit is open. A rate or concurrency rejection
+makes no HTTP request and records a failed forward for manual re-send. The
+other matching rules can still forward.
+
+Buckets start full and reset on process restart or when the configured rate
+or burst changes. Limits are independent across processes. The dashboard
+preview and arbitrary URL replay are outside rule admission.

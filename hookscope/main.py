@@ -25,6 +25,7 @@ from .config import Settings
 from .curl import build_curl, redacted_headers
 from .diagnostics import Delivery, diagnose
 from .errors import ApiError
+from .limits import ForwardLimits
 from .providers import PROVIDERS, delivery_id, verify
 from .replay import FORWARD_SIGNATURE_HEADER, InvalidTargetError, ReplayResult, replay_event
 from .retention import Purger, RetentionPolicy
@@ -181,6 +182,7 @@ def create_app(
             rule for rule in load_rules(None, store.stored_rules()) if rule.name not in file_rule_names
         ]
     circuit = CircuitBreaker(clock, status_is_retryable)
+    limits = ForwardLimits(clock)
     rule_lock = RLock()
     purger = Purger(store, settings.retention if retention is None else retention, clock)
 
@@ -213,7 +215,7 @@ def create_app(
                 attempt,
             )
 
-        deliver(event, rule_list, http_client, record, sleep, clock, circuit=circuit)
+        deliver(event, rule_list, http_client, record, sleep, clock, circuit=circuit, limits=limits)
 
     def decorate_events(events: list[dict]) -> None:
         """Add what the event templates show: pretty body and the forward attempts."""
@@ -613,7 +615,7 @@ def create_app(
             raise ApiError(
                 404, "forward_not_found", f"event {event_id} was never forwarded by rule '{rule_name}'"
             )
-        result = forward_event(event, rule, http_client, circuit=circuit)
+        result = forward_event(event, rule, http_client, circuit=circuit, limits=limits)
         attempt = history[-1]["attempt"] + 1
         store.add_forward(
             event_id, rule.name, rule.target_url, result.status_code, result.elapsed_ms, result.error, attempt

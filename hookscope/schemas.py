@@ -184,6 +184,13 @@ class RetryPolicyOut(BaseModel):
 
 
 class RuleOut(BaseModel):
+    rate_per_second: float | None = Field(
+        default=None, ge=0.001, le=10000, description="Forwarding admission tokens refilled per second."
+    )
+    burst: int = Field(default=1, ge=1, le=10000, description="Token bucket capacity.")
+    max_concurrency: int | None = Field(
+        default=None, ge=1, le=10000, description="Maximum simultaneous forwarding attempts for this rule."
+    )
     signing_secret: str | None = Field(
         default=None, description="Environment reference for outbound signing."
     )
@@ -208,6 +215,12 @@ class RuleOut(BaseModel):
     def serialize_rule(self, handler):
         """Omit default values introduced after the original response contract."""
         data = handler(self)
+        if self.rate_per_second is None:
+            data.pop("rate_per_second", None)
+        if self.burst == 1:
+            data.pop("burst", None)
+        if self.max_concurrency is None:
+            data.pop("max_concurrency", None)
         if self.signing_secret is None:
             data.pop("signing_secret", None)
         if self.timeout_seconds is None:
