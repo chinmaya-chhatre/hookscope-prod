@@ -169,6 +169,8 @@ class ForwardRule:
     rate_per_second: float | None = None
     burst: int = 1
     max_concurrency: int | None = None
+    priority: int = 0
+    stop: bool = False
 
     def matches(self, event: dict) -> bool:
         if not self.enabled or event["verification"] not in FORWARDABLE_STATUSES:
@@ -196,6 +198,8 @@ class ForwardRule:
             **({"rate_per_second": self.rate_per_second} if self.rate_per_second is not None else {}),
             **({"burst": self.burst} if self.burst != 1 else {}),
             **({"max_concurrency": self.max_concurrency} if self.max_concurrency is not None else {}),
+            **({"priority": self.priority} if self.priority else {}),
+            **({"stop": True} if self.stop else {}),
         }
 
 
@@ -307,6 +311,12 @@ def parse_rules(data: object) -> list[ForwardRule]:
             type(max_concurrency) is not int or not 1 <= max_concurrency <= 10000
         ):
             raise InvalidRuleError(f"rule '{name}': max_concurrency must be an integer from 1 to 10000")
+        priority = raw.get("priority", 0)
+        if type(priority) is not int:
+            raise InvalidRuleError(f"rule '{name}': priority must be an integer")
+        stop = raw.get("stop", False)
+        if type(stop) is not bool:
+            raise InvalidRuleError(f"rule '{name}': stop must be a boolean")
         rules.append(
             ForwardRule(
                 name, target_url, source, tuple(event_types), fmt, transform, retry, where, enabled,
@@ -316,6 +326,8 @@ def parse_rules(data: object) -> list[ForwardRule]:
                 rate_per_second=float(rate) if rate is not None else None,
                 burst=burst,
                 max_concurrency=max_concurrency,
+                priority=priority,
+                stop=stop,
             )
         )
     return rules
@@ -406,7 +418,14 @@ def load_rules(path: str | None, stored: Iterable[dict] = ()) -> list[ForwardRul
 
 
 def matching_rules(event: dict, rules: Iterable[ForwardRule]) -> list[ForwardRule]:
-    return [rule for rule in rules if rule.matches(event)]
+    """Select rules in descending priority, preserving input order for ties."""
+    selected = []
+    for rule in sorted(rules, key=lambda rule: rule.priority, reverse=True):
+        if rule.matches(event):
+            selected.append(rule)
+            if rule.stop:
+                break
+    return selected
 
 
 def forward_event(

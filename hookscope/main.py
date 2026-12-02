@@ -220,10 +220,12 @@ def create_app(
     def decorate_events(events: list[dict]) -> None:
         """Add what the event templates show: pretty body and the forward attempts."""
         forwards = store.forwards_by_event([event["id"] for event in events])
+        snapshot = rules
         for event in events:
+            selected = {rule.name for rule in matching_rules(event, snapshot)}
             event["rule_preview"] = [
-                {"name": rule.name, "matches": rule.matches(event), "where": list(rule.where)}
-                for rule in rules
+                {"name": rule.name, "matches": rule.name in selected, "where": list(rule.where)}
+                for rule in snapshot
             ]
             event["pretty_body"] = _pretty(event["body"])
             event["forwards"] = forwards[event["id"]]
@@ -911,8 +913,9 @@ def create_app(
             )
         rule = None
         mapping = payload.transform
+        snapshot = rules
         if payload.rule is not None:
-            rule = next((r for r in rules if r.name == payload.rule), None)
+            rule = next((r for r in snapshot if r.name == payload.rule), None)
             if rule is None:
                 raise ApiError(404, "rule_not_found", f"unknown rule '{payload.rule}'")
             if rule.transform is None:
@@ -928,7 +931,7 @@ def create_app(
             "event_type": kind,
             "rule": rule.name if rule else None,
             # Whether the rule would actually forward this event; null for an ad-hoc transform.
-            "matches": rule.matches(event) if rule else None,
+            "matches": rule in matching_rules(event, snapshot) if rule else None,
             "output": apply_transform(mapping, event, kind),
         }
 
@@ -943,7 +946,8 @@ def create_app(
         event = store.get(event_id)
         if event is None:
             raise ApiError(404, "event_not_found", "event not found")
-        rule = next((rule for rule in rules if rule.name == payload.rule), None)
+        snapshot = rules
+        rule = next((rule for rule in snapshot if rule.name == payload.rule), None)
         if rule is None:
             raise ApiError(404, "rule_not_found", "rule not found")
         try:
@@ -967,7 +971,7 @@ def create_app(
         url = urlsplit(str(prepared.url))
         safe_url = url._replace(netloc=url.netloc.rsplit("@", 1)[-1]).geturl()
         return {
-            "event_id": event_id, "rule": rule.name, "matches": rule.matches(event),
+            "event_id": event_id, "rule": rule.name, "matches": rule in matching_rules(event, snapshot),
             "event_type": event_type(event),
             "request": {
                 "method": prepared.method, "url": safe_url, "headers": headers,
@@ -1005,6 +1009,7 @@ def create_app(
         definition = selected.to_dict() if selected else {
             "name": "new-rule", "target_url": "https://example.com/webhooks",
             "source": None, "event_types": [], "format": "raw", "enabled": True,
+            "priority": 0, "stop": False,
             "where": [], "transform": None,
             "retry": {"attempts": 1, "backoff_seconds": 1, "max_backoff_seconds": 60},
         }

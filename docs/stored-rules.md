@@ -122,6 +122,30 @@ rule snapshot. Pausing is not cancellation. Explicit ad-hoc replay to a target
 URL is independent of rule state. Other server processes still need restart
 to load stored-rule changes.
 
+## Rule priority and stopping
+
+Set `priority` to an integer to evaluate a rule ahead of lower priority rules.
+The default is zero, and equal priorities preserve the existing rule order.
+That order starts with the configured file rules when a file is present,
+followed by stored rules. A process loads stored rules by name on startup
+and appends rules created while it is running. Use distinct priorities
+when the order must stay the same across restarts. An application override
+uses its supplied order.
+The rules list and export retain that order, with priority shown in each
+configured definition.
+
+Set `stop` to `true` to include a matching rule and end selection for that
+event. For example, a rule with `"priority": 10, "stop": true` can route an
+event to a specialized endpoint while preventing a default rule at priority
+zero from also sending it. Earlier matches stay selected. A paused rule or
+one whose filters do not match cannot stop selection. The decision happens
+before delivery, so a failed or limited attempt does not enable a fallback rule.
+
+The fields work in file and stored definitions and in JSON import and export.
+Omitting them sets `priority` to zero and `stop` to false. Those defaults
+are omitted when serializing rules. Event previews use the current selection
+order. Explicit replay and manual resends keep their existing behavior.
+
 ## Rule change history
 
 `GET /api/rule-history` returns committed stored-rule changes, newest first.

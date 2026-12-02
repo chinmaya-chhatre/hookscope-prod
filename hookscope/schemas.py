@@ -184,6 +184,8 @@ class RetryPolicyOut(BaseModel):
 
 
 class RuleOut(BaseModel):
+    priority: int = Field(default=0, strict=True, description="Higher values are evaluated first.")
+    stop: bool = Field(default=False, strict=True, description="End rule selection when this rule matches.")
     rate_per_second: float | None = Field(
         default=None, ge=0.001, le=10000, description="Forwarding admission tokens refilled per second."
     )
@@ -215,6 +217,10 @@ class RuleOut(BaseModel):
     def serialize_rule(self, handler):
         """Omit default values introduced after the original response contract."""
         data = handler(self)
+        if self.priority == 0:
+            data.pop("priority", None)
+        if not self.stop:
+            data.pop("stop", None)
         if self.rate_per_second is None:
             data.pop("rate_per_second", None)
         if self.burst == 1:
