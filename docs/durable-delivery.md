@@ -1,0 +1,77 @@
+# Architecture decision: Durable forwarding with at-least-once delivery
+
+**Status:** Accepted design. The queue described here is not yet implemented.
+
+## Context
+
+HookScope stores the inbound event in SQLite, evaluates forwarding rules, and
+hands the matching rules to a FastAPI background task. For a normal accepted
+delivery, HookScope can return HTTP 202 without waiting for a slow destination.
+The response's `forwarded_to` list identifies selected rules; it does not confirm
+delivery. The task records each attempt after it completes.
+
+If the process exits after the event is stored but before the task runs, the
+event survives and the work to forward it does not. A crash during a retry
+delay likewise leaves no durable record of when to resume. Attempt history
+cannot distinguish a rule that never matched from one whose first attempt
+never finished.
+
+## Decision
+
+Use SQLite as the source of truth for forwarding jobs. Store the event and
+one job for each eligible rule in the same transaction. Resolve the rules at
+ingestion and retain the delivery configuration needed to execute each job
+after a restart. Do not rematch the event against a later rule set. Keep the
+existing signature checks, duplicate suppression, and rule selection
+semantics. Acknowledge the accepted event only after the transaction commits.
+The acknowledgement means the event and its forwarding intent are durable.
+It does not mean a destination has received the request.
+
+A job records the event and rule, attempt count, state, and
+`next_attempt_at`. A worker atomically claims a due job with a time-limited
+lease. It commits the claim before making the HTTP request and releases the
+database transaction during network I/O. Only the current lease holder may
+record the outcome. An expired lease lets another worker recover the job after
+a crash. A stale worker cannot overwrite a newer worker's result.
+
+Record successful jobs as complete. When a failure is retryable and the
+retry budget remains, persist the next eligible time and release the worker
+slot. Store terminal failures and expired jobs with their reason so operators
+can inspect them. Bound the number of active jobs. On graceful shutdown,
+stop claiming work and let active attempts finish or return their claims
+when safe. Keep event data available to queued jobs until they finish or
+expire so retention cannot silently discard outstanding requests.
+
+## Delivery guarantee
+
+The queue provides at-least-once execution for eligible work within its
+retry and age limits. It does not guarantee that a permanently unavailable
+destination will receive a request. A crash before the event and jobs commit
+leaves neither. A crash after commit leaves jobs available for recovery,
+even if the acknowledgement did not reach the provider.
+
+If a destination applies a request and HookScope crashes before recording
+success, a recovered worker can send the request again. SQLite cannot commit
+atomically with an external HTTP service. Use the existing
+`X-HookScope-Event-Id` on retries so a receiver can deduplicate effects by
+event. Scope that key to the sending HookScope instance and the integration
+or rule when several rules can target the same receiver. A receiver should
+record the key with the effect it protects.
+
+## Alternatives and tradeoffs
+
+- Keep background tasks. This keeps the implementation small, but an
+  acknowledged event can lose its forwarding work on a process exit.
+- Forward before responding. This puts destination latency and availability
+  on the webhook request path and still leaves ambiguity if the destination
+  acts but the acknowledgement is lost.
+- Publish to a separate broker. A broker can serve a larger deployment, but
+  writing the event and publishing the job introduces a second failure
+  boundary unless the application also uses an outbox. SQLite lets HookScope
+  start with a single transaction and one operational dependency.
+
+A durable queue adds database writes, lease recovery, and a backlog that
+needs monitoring. Exercise the recovery path by interrupting a worker after
+claiming a job and before recording success. Verify that a committed job
+becomes claimable again, a stale claim cannot change its state, and retries
+reuse the event ID.

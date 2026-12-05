@@ -518,6 +518,8 @@ provider ──POST /hooks/{source}──▶ FastAPI ──▶ signatures.verify
 - `hookscope/transform.py` — JSONPath subset and `transform` mappings for forwarding rules
 - `hookscope/main.py` — app factory (`create_app`) so tests inject a temp DB and secrets
 
+The [durable forwarding decision](docs/durable-delivery.md) describes how forwarding works today and how a persistent queue would recover work after a process exit.
+
 ## Running tests
 
 ```bash
