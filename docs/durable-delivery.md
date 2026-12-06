@@ -1,6 +1,7 @@
 # Architecture decision: Durable forwarding with at-least-once delivery
 
-**Status:** Accepted design. The queue described here is not yet implemented.
+**Status:** Accepted design. SQLite initializes the delivery table. Event
+acceptance and forwarding still use the existing background task path.
 
 ## Context
 
@@ -41,6 +42,21 @@ can inspect them. Bound the number of active jobs. On graceful shutdown,
 stop claiming work and let active attempts finish or return their claims
 when safe. Keep event data available to queued jobs until they finish or
 expire so retention cannot silently discard outstanding requests.
+
+## Delivery table
+
+SQLite creates `deliveries` on startup for new and existing databases. Each
+row has a delivery ID, an event ID, a rule name, an attempt count starting
+at zero, a state starting at `pending`, and a `next_attempt_at` timestamp
+in UTC Unix seconds. An index orders pending rows by scheduled time and then
+by delivery ID. The existing `forwards` table remains the history of HTTP
+attempts.
+
+Startup leaves existing events and attempts intact and does not create jobs
+for them. Purging an event also removes its delivery rows and forward history
+in the same transaction. The table is currently unused by ingress and replay.
+Claim leases, retry scheduling and retention protection for active jobs are
+part of the queue design.
 
 ## Delivery guarantee
 

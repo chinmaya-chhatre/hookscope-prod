@@ -44,6 +44,19 @@ CREATE TABLE IF NOT EXISTS rule_changes (
 );
 CREATE INDEX IF NOT EXISTS rule_changes_name_id ON rule_changes(name, id);
 
+CREATE TABLE IF NOT EXISTS deliveries (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id        INTEGER NOT NULL REFERENCES events(id),
+    rule            TEXT NOT NULL,
+    attempt         INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    state           TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (state IN ('pending', 'leased', 'completed', 'dead_letter', 'expired')),
+    next_attempt_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deliveries_event_id ON deliveries(event_id);
+CREATE INDEX IF NOT EXISTS deliveries_pending_due
+    ON deliveries(next_attempt_at, id) WHERE state = 'pending';
+
 CREATE TABLE IF NOT EXISTS forwards (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id      INTEGER NOT NULL REFERENCES events(id),
@@ -364,7 +377,7 @@ class EventStore:
             return int(cur.lastrowid)
 
     def purge(self, older_than: str | None = None, keep_last: int | None = None) -> int:
-        """Delete old events and their forward attempts; returns how many events were removed.
+        """Delete old events, their forward attempts and delivery rows. Return the event count.
 
         ``older_than`` (an ISO date/datetime, see ``time_bound``) removes events received
         before it; ``keep_last`` keeps only the newest N events. Both may be combined, and an
@@ -386,6 +399,7 @@ class EventStore:
         with self._connect() as conn:
             doomed = f"SELECT id FROM events WHERE {where}"
             conn.execute(f"DELETE FROM forwards WHERE event_id IN ({doomed})", params)
+            conn.execute(f"DELETE FROM deliveries WHERE event_id IN ({doomed})", params)
             return conn.execute(f"DELETE FROM events WHERE {where}", params).rowcount
 
     def count(self) -> int:
