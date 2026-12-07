@@ -1,12 +1,14 @@
 # Architecture decision: Durable forwarding with at-least-once delivery
 
-**Status:** Accepted design. SQLite initializes the delivery table. Event
-acceptance and forwarding still use the existing background task path.
+**Status:** Event acceptance and job creation commit together. The existing
+background task executes forwards and records job progress alongside attempt
+history. A worker that can resume pending jobs is part of the design.
 
 ## Context
 
-HookScope stores the inbound event in SQLite, evaluates forwarding rules, and
-hands the matching rules to a FastAPI background task. For a normal accepted
+Before the delivery table was used, HookScope stored the inbound event in
+SQLite, evaluated forwarding rules, and
+handed the matching rules to a FastAPI background task. For a normal accepted
 delivery, HookScope can return HTTP 202 without waiting for a slow destination.
 The response's `forwarded_to` list identifies selected rules; it does not confirm
 delivery. The task records each attempt after it completes.
@@ -54,13 +56,19 @@ attempts.
 
 Startup leaves existing events and attempts intact and does not create jobs
 for them. Purging an event also removes its delivery rows and forward history
-in the same transaction. The table is currently unused by ingress and replay.
-Claim leases, retry scheduling and retention protection for active jobs are
-part of the queue design.
+in the same transaction. Automatic retention keeps events with active jobs.
+
+Ingress selects rules against the stored, redacted event before committing.
+Rejected deliveries, provider duplicates, and Slack URL verification
+challenges are captured without jobs. Each job stores the selected rule's
+definition, including environment variable references. Protect the SQLite
+file and its backups as you would the forwarding configuration. Manual
+replay continues to use its existing path.
+Claim leases and durable retry scheduling are part of the queue design.
 
 ## Delivery guarantee
 
-The queue provides at-least-once execution for eligible work within its
+The worker design provides at-least-once execution for eligible work within its
 retry and age limits. It does not guarantee that a permanently unavailable
 destination will receive a request. A crash before the event and jobs commit
 leaves neither. A crash after commit leaves jobs available for recovery,

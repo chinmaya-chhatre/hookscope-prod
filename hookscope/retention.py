@@ -76,7 +76,11 @@ class Purger:
         self._last_run = self.clock()
         if not self.policy.enabled:
             return 0
-        return self.store.purge(older_than=self.policy.cutoff(), keep_last=self.policy.max_events)
+        return self.store.purge(
+            older_than=self.policy.cutoff(),
+            keep_last=self.policy.max_events,
+            protect_active_deliveries=True,
+        )
 
     def maybe_run(self) -> int:
         """Purge if enabled and the interval has passed since the last run."""

@@ -37,6 +37,7 @@ from .rules import (
     forward_event,
     forward_request,
     is_dead_letter,
+    is_retryable,
     load_rules,
     matching_rules,
     parse_rules,
@@ -204,7 +205,13 @@ def create_app(
                     "error": result.error or None,
                 },
             )
-            # Each attempt is stored as it completes, so retries show up while backing off.
+            # Keep the job and the attempt history consistent across process exits.
+            if result.ok:
+                state = "completed"
+            elif attempt >= rule.retry.attempts or not is_retryable(result):
+                state = "dead_letter"
+            else:
+                state = "pending"
             store.add_forward(
                 event_id,
                 rule.name,
@@ -213,6 +220,7 @@ def create_app(
                 result.elapsed_ms,
                 result.error,
                 attempt,
+                delivery_state=state,
             )
 
         deliver(event, rule_list, http_client, record, sleep, clock, circuit=circuit, limits=limits)
@@ -349,6 +357,14 @@ def create_app(
         result = verify(source, body, headers, secrets.get(source), url=url)
         diagnosis = diagnose(Delivery(source, body, headers, secrets.get(source), url, result))
         provider_delivery_id = delivery_id(source, headers, body)
+        challenge = _slack_challenge(source, body) if not result.rejected else None
+        to_forward: list[ForwardRule] = []
+        rule_snapshot = rules
+
+        def select_deliveries(event: dict) -> list[dict]:
+            to_forward.extend(matching_rules(event, rule_snapshot))
+            return [rule.to_dict() for rule in to_forward]
+
         event_id = store.add(
             source=source,
             headers=headers,
@@ -359,6 +375,7 @@ def create_app(
             request_id=rid,
             diagnosis=diagnosis.to_dict() if diagnosis else None,
             delivery_id=provider_delivery_id,
+            select_deliveries=select_deliveries if challenge is None else None,
         )
         log.log(
             logging.WARNING if result.rejected else logging.INFO,
@@ -373,13 +390,10 @@ def create_app(
                 "bytes": len(body),
             },
         )
-        challenge = _slack_challenge(source, body) if not result.rejected else None
         if challenge is not None:
             # Slack's endpoint verification handshake: echo the challenge, never forward it.
             return JSONResponse({"challenge": challenge}, status_code=200)
         # Forward after responding so a slow target never delays the provider's delivery.
-        event = store.get(event_id)
-        to_forward = matching_rules(event, rules) if event and event["duplicate_of"] is None else []
         if to_forward:
             background.add_task(run_forwards, event_id, to_forward)
         # Runs after forwarding, and keeps at least the newest event, so this one survives.

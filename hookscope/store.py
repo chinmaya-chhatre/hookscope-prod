@@ -6,7 +6,7 @@ import base64
 import binascii
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 
@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
     attempt         INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
     state           TEXT NOT NULL DEFAULT 'pending'
                     CHECK (state IN ('pending', 'leased', 'completed', 'dead_letter', 'expired')),
-    next_attempt_at INTEGER NOT NULL
+    next_attempt_at INTEGER NOT NULL,
+    rule_definition TEXT
 );
 CREATE INDEX IF NOT EXISTS deliveries_event_id ON deliveries(event_id);
 CREATE INDEX IF NOT EXISTS deliveries_pending_due
@@ -244,12 +245,16 @@ class EventStore:
         request_id: str | None = None,
         diagnosis: dict[str, str] | None = None,
         delivery_id: str | None = None,
+        *,
+        select_deliveries: Callable[[dict], list[dict]] | None = None,
     ) -> int:
         """Store an event. Pass ``raw_body`` (the bytes as received) so that bodies which
         are not valid UTF-8 can later be replayed and forwarded byte for byte.
 
         Accepted captures with a provider ID record the first retained match's original ID.
         The lookup and insert run in one SQLite write statement, including across processes.
+        When provided, select_deliveries receives the stored, redacted event for an accepted
+        original. Its rule definitions are queued in the same transaction.
         """
         body_base64 = None
         if raw_body is not None:
@@ -282,7 +287,18 @@ class EventStore:
                     verification,
                 ),
             )
-            return int(cur.lastrowid)
+            event_id = int(cur.lastrowid)
+            if select_deliveries is not None and verification in ("valid", "no_secret"):
+                row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+                if row["duplicate_of"] is None:
+                    definitions = select_deliveries(_to_dict(row))
+                    due = int(datetime.now(UTC).timestamp())
+                    conn.executemany(
+                        "INSERT INTO deliveries (event_id, rule, next_attempt_at, rule_definition) "
+                        "VALUES (?, ?, ?, ?)",
+                        [(event_id, rule["name"], due, json.dumps(rule)) for rule in definitions],
+                    )
+            return event_id
 
     def check_writable(self, timeout: float = 1.0) -> None:
         """Raise ``sqlite3.Error`` unless a write transaction can be started right now.
@@ -366,6 +382,8 @@ class EventStore:
         elapsed_ms: int,
         error: str = "",
         attempt: int = 1,
+        *,
+        delivery_state: str | None = None,
     ) -> int:
         with self._connect() as conn:
             cur = conn.execute(
@@ -374,14 +392,27 @@ class EventStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, rule, target_url, _now(), status_code, elapsed_ms, error, attempt),
             )
+            if delivery_state is not None:
+                conn.execute(
+                    "UPDATE deliveries SET attempt = ?, state = ? "
+                    "WHERE event_id = ? AND rule = ? AND state = 'pending'",
+                    (attempt, delivery_state, event_id, rule),
+                )
             return int(cur.lastrowid)
 
-    def purge(self, older_than: str | None = None, keep_last: int | None = None) -> int:
+    def purge(
+        self,
+        older_than: str | None = None,
+        keep_last: int | None = None,
+        *,
+        protect_active_deliveries: bool = False,
+    ) -> int:
         """Delete old events, their forward attempts and delivery rows. Return the event count.
 
         ``older_than`` (an ISO date/datetime, see ``time_bound``) removes events received
         before it; ``keep_last`` keeps only the newest N events. Both may be combined, and an
         event goes if either rule says so. With neither, nothing is deleted.
+        Automatic retention protects events with pending or leased delivery jobs.
         """
         conditions: list[str] = []
         params: list = []
@@ -395,7 +426,12 @@ class EventStore:
             params.append(keep_last)
         if not conditions:
             return 0
-        where = " OR ".join(conditions)
+        where = "(" + " OR ".join(conditions) + ")"
+        if protect_active_deliveries:
+            where += (
+                " AND NOT EXISTS (SELECT 1 FROM deliveries "
+                "WHERE event_id = events.id AND state IN ('pending', 'leased'))"
+            )
         with self._connect() as conn:
             doomed = f"SELECT id FROM events WHERE {where}"
             conn.execute(f"DELETE FROM forwards WHERE event_id IN ({doomed})", params)
@@ -479,6 +515,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(forwards)")}
     if "attempt" not in columns:
         conn.execute("ALTER TABLE forwards ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
+    delivery_columns = {row["name"] for row in conn.execute("PRAGMA table_info(deliveries)")}
+    if "rule_definition" not in delivery_columns:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN rule_definition TEXT")
     event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
     if "body_base64" not in event_columns:
         conn.execute("ALTER TABLE events ADD COLUMN body_base64 TEXT")
