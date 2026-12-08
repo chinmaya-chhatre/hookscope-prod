@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from hookscope.main import create_app
 from hookscope.rules import InvalidRuleError, matching_rules, parse_rules
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 TARGET = "https://receiver.test/webhook"
 
@@ -74,6 +75,7 @@ def test_stored_rule_order_controls_delivery_and_preview(tmp_path, monkeypatch):
 
             response = client.post("/hooks/generic", content=b"{}").json()
             assert response["forwarded_to"] == ["audit", "specific"]
+            wait_for_forwards(store, response["id"], 2)
             assert attempts == ["audit", "specific"]
             preview = client.post(
                 f"/api/events/{response['id']}/rule-preview", json={"rule": "default"}
@@ -86,3 +88,4 @@ def test_stored_rule_order_controls_delivery_and_preview(tmp_path, monkeypatch):
             assert "priority" not in replacement.json() and "stop" not in replacement.json()
             response = client.post("/hooks/generic", content=b'{"next":true}').json()
             assert response["forwarded_to"] == ["audit", "default", "specific"]
+            wait_for_forwards(store, response["id"], 3)

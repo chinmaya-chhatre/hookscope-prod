@@ -530,13 +530,14 @@ def forward_attempts(
     *,
     circuit: CircuitBreaker | None = None,
     limits: ForwardLimits | None = None,
+    first_attempt: int = 1,
 ) -> Iterator[tuple[int, ReplayResult, float | None]]:
     """Forward the event lazily, one attempt per ``next()``, following the rule's retry policy.
 
     Yields ``(attempt, result, delay)`` where ``delay`` is how long to wait before the
     next attempt, or None when there is none (success, permanent failure, or out of attempts).
     """
-    for attempt in range(1, rule.retry.attempts + 1):
+    for attempt in range(first_attempt, rule.retry.attempts + 1):
         result = forward_event(event, rule, client, circuit=circuit, limits=limits)
         if attempt == rule.retry.attempts or not is_retryable(result):
             yield attempt, result, None
@@ -554,6 +555,8 @@ def deliver(
     *,
     circuit: CircuitBreaker | None = None,
     limits: ForwardLimits | None = None,
+    first_attempt: Callable[[ForwardRule], int] | None = None,
+    can_attempt: Callable[[], bool] | None = None,
 ) -> None:
     """Forward an event to every rule, interleaving retries.
 
@@ -562,7 +565,10 @@ def deliver(
     """
     now = clock()
     queue = [
-        (now, index, rule, forward_attempts(event, rule, client, circuit=circuit, limits=limits))
+        (now, index, rule, forward_attempts(
+            event, rule, client, circuit=circuit, limits=limits,
+            first_attempt=first_attempt(rule) if first_attempt is not None else 1,
+        ))
         for index, rule in enumerate(rules) if rule.enabled
     ]
     heapq.heapify(queue)
@@ -571,6 +577,8 @@ def deliver(
         wait = due - clock()
         if wait > 0:
             sleep(wait)
+        if can_attempt is not None and not can_attempt():
+            return
         attempt, result, delay = next(attempts)
         record(rule, attempt, result)
         if delay is not None:

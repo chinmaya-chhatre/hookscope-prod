@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 BODY = b'{"action":"opened"}'
 SECRET = "sample-secret"
@@ -56,7 +57,9 @@ def test_duplicate_is_recorded_without_forwarding(tmp_path):
                 None,
             ]
             assert client.get(f"/api/events/{repeat_id}/forwards").json() == []
+            wait_for_forwards(store, original_id)
             assert attempts == [BODY]
+            assert len(store.list_forwards(original_id)) == 1
 
 
 def test_lookup_scopes_source_and_verification_and_requires_a_provider_id(tmp_path):

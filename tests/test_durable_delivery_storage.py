@@ -1,6 +1,9 @@
 import json
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier, Event
 
 import httpx
 import pytest
@@ -9,6 +12,7 @@ from fastapi.testclient import TestClient
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule, RetryPolicy
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 
 def test_existing_store_creates_delivery_table_without_backfilling(tmp_path):
@@ -101,9 +105,9 @@ def test_ingress_commits_jobs_before_forwarding_and_records_outcomes(tmp_path):
         assert len(rows) == 2
         assert [row[0] for row in rows] == ["first", "second"]
         if request.url.path == "/first":
-            assert rows[0][1] == "pending"
+            assert rows[0][1] == "leased"
             assert json.loads(rows[0][2]) == rules[0].to_dict()
-            assert store.count() == 1
+            assert store.get(int(request.headers["X-HookScope-Event-Id"]))["source"] == "github"
             return httpx.Response(204)
         assert request.url.path == "/second"
         return httpx.Response(400)
@@ -116,6 +120,7 @@ def test_ingress_commits_jobs_before_forwarding_and_records_outcomes(tmp_path):
             headers = {"X-GitHub-Delivery": "same-id"}
             original = client.post("/hooks/github", json={}, headers=headers)
             repeated = client.post("/hooks/github", json={}, headers=headers)
+            wait_for_forwards(store, original.json()["id"], 2)
 
     assert original.status_code == repeated.status_code == 202
     assert original.json()["forwarded_to"] == ["first", "second"]
@@ -142,3 +147,88 @@ def test_retention_preserves_pending_jobs_until_they_finish(tmp_path):
     assert store.purge(keep_last=1, protect_active_deliveries=True) == 1
     assert store.get(original) is None
     assert store.get(newest) is not None
+
+
+def test_workers_claim_due_jobs_once_and_only_current_lease_can_record(tmp_path):
+    store = EventStore(str(tmp_path / "events.db"))
+    event_id = store.add(
+        "github", {}, "{}", "valid", "",
+        select_deliveries=lambda event: [ForwardRule("support", "http://sink.test").to_dict()],
+    )
+    now = int(time.time())
+    with closing(sqlite3.connect(store.path)) as conn:
+        due = conn.execute("SELECT next_attempt_at FROM deliveries").fetchone()[0]
+    assert store.claim_deliveries("too-early", due - 1, 30) == []
+    gate = Barrier(2)
+
+    def claim(token):
+        gate.wait(timeout=5)
+        return store.claim_deliveries(token, now, 30)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        batches = list(workers.map(claim, ["worker-a", "worker-b"]))
+    assert sorted(map(len, batches)) == [0, 1]
+    original_token = "worker-a" if batches[0] else "worker-b"
+    delivery_id = (batches[0] or batches[1])[0]["id"]
+    assert store.claim_deliveries("another", now, 30) == []
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("UPDATE deliveries SET lease_expires_at = ? WHERE id = ?", (now, delivery_id))
+
+    assert not store.renew_deliveries(original_token, 30)
+    assert store.claim_deliveries("recovered", now, 30)[0]["id"] == delivery_id
+    assert store.add_forward(
+        event_id, "support", "http://sink.test", 400, 1,
+        delivery_state="dead_letter", delivery_claim=(delivery_id, original_token),
+    ) is None
+    assert store.add_forward(
+        event_id, "support", "http://sink.test", 204, 1,
+        delivery_state="completed", delivery_claim=(delivery_id, "recovered"),
+    ) is not None
+    assert [row["status_code"] for row in store.list_forwards(event_id)] == [204]
+    assert store.claim_deliveries("finished", now + 60, 30) == []
+
+
+def test_lifespan_worker_resumes_stored_snapshot_and_attempt_number(tmp_path):
+    store = EventStore(str(tmp_path / "events.db"))
+    rule = ForwardRule("support", "http://sink.test/original", retry=RetryPolicy(2))
+    event_id = store.add(
+        "github", {}, "{}", "valid", "", select_deliveries=lambda event: [rule.to_dict()],
+    )
+    now = int(time.time())
+    job = store.claim_deliveries("first-worker", now, 30)[0]
+    store.add_forward(
+        event_id, rule.name, rule.target_url, 503, 1,
+        delivery_state="leased", delivery_claim=(job["id"], "first-worker"),
+    )
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("UPDATE deliveries SET lease_expires_at = ? WHERE id = ?", (now, job["id"]))
+
+    sending = Event()
+    unblock = Event()
+    requests = []
+
+    def target(request):
+        requests.append((request.url.path, request.headers["X-HookScope-Event-Id"]))
+        sending.set()
+        if not unblock.wait(5):
+            raise RuntimeError("test did not release the destination")
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+        app = create_app(
+            store=store, secrets={}, rules=[], http_client=outgoing, admin_password="",
+        )
+        with TestClient(app) as client:
+            try:
+                assert sending.wait(5)
+                assert client.get("/healthz").status_code == 200
+                assert client.post("/hooks/github", json={}).status_code == 202
+            finally:
+                unblock.set()
+
+    assert requests == [("/original", str(event_id))]
+    assert [row["attempt"] for row in store.list_forwards(event_id)] == [1, 2]
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute(
+            "SELECT state, lease_token, lease_expires_at FROM deliveries WHERE id = ?", (job["id"],)
+        ).fetchone() == ("dead_letter", None, None)

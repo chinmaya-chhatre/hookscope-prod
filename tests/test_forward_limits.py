@@ -9,6 +9,7 @@ from hookscope.limits import CONCURRENCY_LIMIT_ERROR, RATE_LIMIT_ERROR, ForwardL
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule, InvalidRuleError, RetryPolicy, parse_rules
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 TARGET = "https://receiver.test/hooks"
 
@@ -78,9 +79,10 @@ def test_retries_and_manual_resends_share_rule_budget(tmp_path):
         ForwardRule("limited", TARGET, retry=RetryPolicy(3, 0.25, 1), rate_per_second=1),
         ForwardRule("other", TARGET),
     ]
+    store = EventStore(str(tmp_path / "events.db"))
     with httpx.Client(transport=httpx.MockTransport(send)) as http:
         app = create_app(
-            store=EventStore(str(tmp_path / "events.db")),
+            store=store,
             secrets={},
             http_client=http,
             rules=rules,
@@ -90,6 +92,7 @@ def test_retries_and_manual_resends_share_rule_budget(tmp_path):
         )
         with TestClient(app) as client:
             event_id = client.post("/hooks/generic", content=b"{}").json()["id"]
+            wait_for_forwards(store, event_id, 3)
             assert attempts == ["limited", "other"]
             rows = client.get(f"/api/events/{event_id}/forwards").json()
             assert [row["error"] for row in rows if row["rule"] == "limited"][-1] == RATE_LIMIT_ERROR

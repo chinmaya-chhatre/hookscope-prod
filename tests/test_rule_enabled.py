@@ -10,6 +10,7 @@ from hookscope.main import create_app
 from hookscope.rules import ForwardRule, InvalidRuleError, deliver, load_rules, parse_rules
 from hookscope.schemas import RuleOut
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 
 def definition(**extra):
@@ -83,8 +84,9 @@ def test_api_pause_resume_restart_and_manual_resend(tmp_path, monkeypatch):
             assert resumed.status_code == 200
             received = client.post("/hooks/generic", json={}).json()
             assert received["forwarded_to"] == ["paused"]
-            assert len(calls) == 1
             event_id = received["id"]
+            wait_for_forwards(store, event_id)
+            assert len(calls) == 1
             before = client.get(f"/api/events/{event_id}/forwards").json()
             assert client.put("/api/rules/paused", json=definition(enabled=False)).status_code == 200
             assert client.get("/api/dead-letters").json()[0]["resendable"] is False

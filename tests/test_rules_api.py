@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from hookscope.main import create_app
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 
 def test_create_persist_and_forward(tmp_path, monkeypatch):
@@ -20,9 +21,10 @@ def test_create_persist_and_forward(tmp_path, monkeypatch):
         assert response.status_code == 201
         assert response.json()["where"] == definition["where"]
         assert client.get("/api/rules").json() == [response.json()]
-        client.post("/hooks/generic", json={"amount": 5})
+        assert client.post("/hooks/generic", json={"amount": 5}).json()["forwarded_to"] == []
         assert calls == []
-        client.post("/hooks/generic", json={"amount": 20})
+        received = client.post("/hooks/generic", json={"amount": 20}).json()
+        wait_for_forwards(store, received["id"])
         assert len(calls) == 1
         assert client.post("/api/rules", json=definition).status_code == 409
     with TestClient(create_app(store=store, admin_password=None)) as client:

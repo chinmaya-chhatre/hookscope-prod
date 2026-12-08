@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from hookscope.main import create_app
 from hookscope.rules import InvalidRuleError
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 
 def definition(name="stored", target="http://localhost/first", **extra):
@@ -35,19 +36,22 @@ def test_replace_activates_full_definition_and_survives_restart(setup):
         target="http://localhost/second", where=[{"path": "$.amount", "op": "gt", "value": 10}]
     )
     with TestClient(create_app(store=store, http_client=target, admin_password="")) as client:
-        client.post("/hooks/generic", json={"amount": 20})
+        first = client.post("/hooks/generic", json={"amount": 20}).json()
         response = client.put("/api/rules/stored", json=replacement)
         assert response.status_code == 200
         assert response.json()["where"] == replacement["where"]
         assert client.get("/api/rules").json() == [response.json()]
         client.post("/hooks/generic", json={"amount": 5})
-        client.post("/hooks/generic", json={"amount": 20})
+        second = client.post("/hooks/generic", json={"amount": 20}).json()
+        wait_for_forwards(store, first["id"])
+        wait_for_forwards(store, second["id"])
         assert calls == ["http://localhost/first", "http://localhost/second"]
         # PUT is a full replacement. Omitted fields reset to parser defaults.
         response = client.put("/api/rules/stored", json={"target_url": "http://localhost/third"})
         assert response.status_code == 200
         assert "where" not in response.json()
-        client.post("/hooks/generic", json={"amount": 5})
+        third = client.post("/hooks/generic", json={"amount": 5}).json()
+        wait_for_forwards(store, third["id"])
         assert calls[-1] == "http://localhost/third"
     with TestClient(create_app(store=store, admin_password="")) as client:
         assert client.get("/api/rules").json() == [response.json()]
@@ -62,7 +66,9 @@ def test_delete_stops_new_forwards_preserves_history_and_survives_restart(setup)
         assert response.status_code == 200
         assert response.json() == {"name": "stored", "deleted": True}
         assert client.get("/api/rules").json() == []
-        client.post("/hooks/generic", json={})
+        ignored = client.post("/hooks/generic", json={}).json()
+        assert ignored["forwarded_to"] == []
+        wait_for_forwards(store, event_id)
         assert calls == ["http://localhost/first"]
         assert store.get(event_id) is not None
         assert len(store.forwards_by_event([event_id])[event_id]) == 1
@@ -89,7 +95,8 @@ def test_invalid_replacement_has_no_live_or_stored_side_effects(setup, payload):
         response = client.put("/api/rules/stored", json=payload)
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "invalid_rule"
-        client.post("/hooks/generic", json={})
+        received = client.post("/hooks/generic", json={}).json()
+        wait_for_forwards(store, received["id"])
         assert calls == ["http://localhost/first"]
     assert store.stored_rules() == before
 
@@ -104,7 +111,8 @@ def test_file_rule_collision_is_read_only(setup, tmp_path, monkeypatch):
     with TestClient(create_app(store=store, http_client=target, admin_password="")) as client:
         assert client.put("/api/rules/stored", json=definition()).status_code == 409
         assert client.delete("/api/rules/stored").status_code == 409
-        client.post("/hooks/generic", json={})
+        received = client.post("/hooks/generic", json={}).json()
+        wait_for_forwards(store, received["id"])
         assert calls == ["http://localhost/file"]
     assert store.stored_rules() == before
     assert file.read_text() == original
@@ -139,7 +147,8 @@ def test_failed_persistence_does_not_change_live_rules(setup, monkeypatch, metho
     ) as client:
         kwargs = {"json": definition(target="http://localhost/new")} if method == "put" else {}
         assert getattr(client, method)("/api/rules/stored", **kwargs).status_code == 500
-        client.post("/hooks/generic", json={})
+        received = client.post("/hooks/generic", json={}).json()
+        wait_for_forwards(store, received["id"])
         assert calls == ["http://localhost/first"]
     assert store.stored_rules()[0]["target_url"] == "http://localhost/first"
 

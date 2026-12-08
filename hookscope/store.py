@@ -78,6 +78,7 @@ CREATE INDEX IF NOT EXISTS events_source_id ON events(source, id);
 
 JOURNAL_MODES = ("wal", "delete")
 DEFAULT_BUSY_TIMEOUT_MS = 5000
+SQLITE_UNIX_TIME = "CAST(strftime('%s', 'now') AS INTEGER)"
 
 
 class EventStore:
@@ -384,21 +385,80 @@ class EventStore:
         attempt: int = 1,
         *,
         delivery_state: str | None = None,
-    ) -> int:
+        delivery_claim: tuple[int, str] | None = None,
+    ) -> int | None:
         with self._connect() as conn:
+            if delivery_claim is not None:
+                delivery_id, token = delivery_claim
+                # Reject stale workers before either the job or its attempt history is changed.
+                updated = conn.execute(
+                    "UPDATE deliveries SET attempt = ?, state = ?, "
+                    "lease_token = CASE WHEN ? = 'leased' THEN lease_token END, "
+                    "lease_expires_at = CASE WHEN ? = 'leased' THEN lease_expires_at END "
+                    "WHERE id = ? AND state = 'leased' AND lease_token = ? "
+                    f"AND lease_expires_at > {SQLITE_UNIX_TIME}",
+                    (attempt, delivery_state, delivery_state, delivery_state, delivery_id, token),
+                )
+                if not updated.rowcount:
+                    return None
             cur = conn.execute(
                 "INSERT INTO forwards "
                 "(event_id, rule, target_url, forwarded_at, status_code, elapsed_ms, error, attempt) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (event_id, rule, target_url, _now(), status_code, elapsed_ms, error, attempt),
             )
-            if delivery_state is not None:
+            if delivery_state is not None and delivery_claim is None:
                 conn.execute(
                     "UPDATE deliveries SET attempt = ?, state = ? "
                     "WHERE event_id = ? AND rule = ? AND state = 'pending'",
                     (attempt, delivery_state, event_id, rule),
                 )
             return int(cur.lastrowid)
+
+    def claim_deliveries(
+        self, token: str, now: int, lease_seconds: int, event_id: int | None = None
+    ) -> list[sqlite3.Row]:
+        """Lease the due jobs for one event, or return an empty list when there is no work."""
+        due = "((state = 'pending' AND next_attempt_at <= ?) OR (state = 'leased' AND lease_expires_at <= ?))"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if event_id is None:
+                row = conn.execute(
+                    f"SELECT event_id FROM deliveries WHERE {due} ORDER BY next_attempt_at, id LIMIT 1",
+                    (now, now),
+                ).fetchone()
+                if row is None:
+                    return []
+                event_id = row["event_id"]
+            rows = conn.execute(
+                f"SELECT id, event_id, attempt, rule_definition FROM deliveries "
+                f"WHERE event_id = ? AND {due} ORDER BY id",
+                (event_id, now, now),
+            ).fetchall()
+            conn.executemany(
+                "UPDATE deliveries SET state = 'leased', lease_token = ?, lease_expires_at = ? "
+                "WHERE id = ?",
+                [(token, now + lease_seconds, row["id"]) for row in rows],
+            )
+        return rows
+
+    def renew_deliveries(self, token: str, lease_seconds: int) -> bool:
+        with self._connect() as conn:
+            updated = conn.execute(
+                f"UPDATE deliveries SET lease_expires_at = {SQLITE_UNIX_TIME} + ? "
+                f"WHERE state = 'leased' AND lease_token = ? AND lease_expires_at > {SQLITE_UNIX_TIME}",
+                (lease_seconds, token),
+            )
+            return bool(updated.rowcount)
+
+    def expire_delivery(self, delivery_id: int, token: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE deliveries SET state = 'expired', lease_token = NULL, lease_expires_at = NULL "
+                "WHERE id = ? AND state = 'leased' AND lease_token = ? "
+                f"AND lease_expires_at > {SQLITE_UNIX_TIME}",
+                (delivery_id, token),
+            )
 
     def purge(
         self,
@@ -518,6 +578,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     delivery_columns = {row["name"] for row in conn.execute("PRAGMA table_info(deliveries)")}
     if "rule_definition" not in delivery_columns:
         conn.execute("ALTER TABLE deliveries ADD COLUMN rule_definition TEXT")
+    if "lease_token" not in delivery_columns:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN lease_token TEXT")
+    if "lease_expires_at" not in delivery_columns:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN lease_expires_at INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS deliveries_lease_due "
+                 "ON deliveries(lease_expires_at) WHERE state = 'leased'")
+    conn.execute("CREATE INDEX IF NOT EXISTS deliveries_lease_token "
+                 "ON deliveries(lease_token) WHERE state = 'leased'")
     event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
     if "body_base64" not in event_columns:
         conn.execute("ALTER TABLE events ADD COLUMN body_base64 TEXT")

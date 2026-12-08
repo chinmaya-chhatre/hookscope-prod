@@ -1,8 +1,8 @@
 # Architecture decision: Durable forwarding with at-least-once delivery
 
-**Status:** Event acceptance and job creation commit together. The existing
-background task executes forwards and records job progress alongside attempt
-history. A worker that can resume pending jobs is part of the design.
+**Status:** Event acceptance and job creation commit together. The server's
+delivery worker claims due jobs, forwards them, and records job progress
+with their attempt history.
 
 ## Context
 
@@ -64,7 +64,12 @@ challenges are captured without jobs. Each job stores the selected rule's
 definition, including environment variable references. Protect the SQLite
 file and its backups as you would the forwarding configuration. Manual
 replay continues to use its existing path.
-Claim leases and durable retry scheduling are part of the queue design.
+The worker processes one event's due jobs at a time and preserves the
+ordering of their first attempts. It renews a five-minute lease before
+each attempt and extends it through retry delays. If a lease expires,
+another worker can claim the job and continue from the last recorded
+attempt. Attempts under an expired or replaced lease cannot update job
+state or append attempt history. Retry delays still run in the worker.
 
 ## Delivery guarantee
 

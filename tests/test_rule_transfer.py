@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from hookscope.main import create_app
 from hookscope.rules import InvalidRuleError, parse_rules
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 
 def rule(name="new", **extra):
@@ -44,9 +45,10 @@ def test_round_trip_preserves_normalized_rules_and_activation(store, tmp_path):
         assert 'filename="hookscope-rules.json"' in exported.headers["content-disposition"]
         assert exported.headers["content-type"] == "application/json"
         assert exported.headers["cache-control"] == "no-store"
-        client.post("/hooks/generic", json={"amount": 5})
+        assert client.post("/hooks/generic", json={"amount": 5}).json()["forwarded_to"] == []
         assert calls == []
-        client.post("/hooks/generic", json={"amount": 20})
+        received = client.post("/hooks/generic", json={"amount": 20}).json()
+        wait_for_forwards(store, received["id"])
         assert len(calls) == 1
         assert json.loads(calls[0].content) == {"amount": 20}
     fresh = EventStore(str(tmp_path / "copy.db"))

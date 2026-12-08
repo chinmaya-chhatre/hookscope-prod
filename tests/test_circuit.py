@@ -9,6 +9,7 @@ from hookscope.main import create_app
 from hookscope.replay import ReplayResult
 from hookscope.rules import ForwardRule, RetryPolicy, status_is_retryable
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 TARGET = "https://receiver.test/webhook"
 
@@ -68,9 +69,10 @@ def test_rule_retries_and_manual_resend_share_the_target_circuit(tmp_path):
         now += seconds
 
     rules = [ForwardRule("first", TARGET, retry=RetryPolicy(8, 1, 1)), ForwardRule("second", TARGET)]
+    store = EventStore(str(tmp_path / "events.db"))
     with httpx.Client(transport=httpx.MockTransport(send)) as http:
         app = create_app(
-            store=EventStore(str(tmp_path / "events.db")),
+            store=store,
             secrets={},
             http_client=http,
             rules=rules,
@@ -80,6 +82,7 @@ def test_rule_retries_and_manual_resend_share_the_target_circuit(tmp_path):
         )
         with TestClient(app) as client:
             event = client.post("/hooks/generic", content=b"{}").json()["id"]
+            wait_for_forwards(store, event, 6)
             assert requests == ["first", "second", "first", "first", "first"]
             history = client.get(f"/api/events/{event}/forwards").json()
             assert len(history) == 6
@@ -114,10 +117,11 @@ def test_dashboard_and_metrics_report_shared_circuit_without_sending(tmp_path):
         ForwardRule("second", target, enabled=False),
         ForwardRule("other", other, enabled=False),
     ]
+    store = EventStore(str(tmp_path / "events.db"))
 
     with httpx.Client(transport=httpx.MockTransport(send)) as http:
         app = create_app(
-            store=EventStore(str(tmp_path / "events.db")),
+            store=store,
             secrets={},
             http_client=http,
             rules=rules,
@@ -140,7 +144,9 @@ def test_dashboard_and_metrics_report_shared_circuit_without_sending(tmp_path):
             check_state("closed")
             assert not calls
             for _ in range(5):
-                assert client.post("/hooks/generic", content=b"{}").status_code < 300
+                received = client.post("/hooks/generic", content=b"{}")
+                assert received.status_code < 300
+                wait_for_forwards(store, received.json()["id"])
 
             check_state("open")
             now += 30
@@ -148,6 +154,8 @@ def test_dashboard_and_metrics_report_shared_circuit_without_sending(tmp_path):
             check_state("half_open")
             assert len(calls) == 5
 
-            assert client.post("/hooks/generic", content=b"{}").status_code < 300
+            received = client.post("/hooks/generic", content=b"{}")
+            assert received.status_code < 300
+            wait_for_forwards(store, received.json()["id"])
             check_state("closed")
             assert len(calls) == 6

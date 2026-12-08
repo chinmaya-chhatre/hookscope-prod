@@ -5,19 +5,23 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, Thread
 from typing import Annotated
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from fastapi import BackgroundTasks, Body, FastAPI, Query, Request
 from fastapi import Path as PathParam
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__, auth, errors, logs, metrics, request_id
 from .circuit import CircuitBreaker
@@ -32,6 +36,7 @@ from .retention import Purger, RetentionPolicy
 from .rules import (
     ForwardRule,
     InvalidRuleError,
+    RetryPolicy,
     deliver,
     event_type,
     forward_event,
@@ -103,6 +108,8 @@ def header_problem(request: Request, max_headers: int, max_bytes: int) -> str | 
         return f"headers are {size} bytes (the limit is {max_bytes})"
     return None
 REPLAY_TIMEOUT_SECONDS = 10.0
+DELIVERY_LEASE_SECONDS = 300
+DELIVERY_POLL_SECONDS = 0.25
 DASHBOARD_PAGE_SIZE = 100
 
 API_DESCRIPTION = (
@@ -187,10 +194,38 @@ def create_app(
     rule_lock = RLock()
     purger = Purger(store, settings.retention if retention is None else retention, clock)
 
-    def run_forwards(event_id: int, rule_list: list[ForwardRule]) -> None:
+    def run_claimed_deliveries(event_id: int | None = None) -> bool:
+        token = uuid4().hex
+        jobs = store.claim_deliveries(token, int(time.time()), DELIVERY_LEASE_SECONDS, event_id)
+        if not jobs:
+            return False
+        event_id = jobs[0]["event_id"]
         event = store.get(event_id)
         if event is None:
-            return
+            return True  # A manual purge removed the event and its jobs.
+
+        rule_list = []
+        claims = {}
+        for job in jobs:
+            try:
+                definition = json.loads(job["rule_definition"])
+                definition["retry"] = RetryPolicy(**definition["retry"])
+                rule = ForwardRule(**definition)
+                if not rule.enabled or job["attempt"] >= rule.retry.attempts:
+                    raise ValueError("delivery has no attempts remaining")
+            except (TypeError, ValueError, KeyError):
+                store.expire_delivery(job["id"], token)
+                log.warning("delivery has no usable rule snapshot", extra={"delivery_id": job["id"]})
+                continue
+            rule_list.append(rule)
+            claims[id(rule)] = job
+
+        def renew() -> bool:
+            return store.renew_deliveries(token, DELIVERY_LEASE_SECONDS)
+
+        def wait_for_retry(delay: float) -> None:
+            if store.renew_deliveries(token, DELIVERY_LEASE_SECONDS + math.ceil(delay)):
+                sleep(delay)
 
         def record(rule: ForwardRule, attempt: int, result: ReplayResult) -> None:
             log.log(
@@ -211,7 +246,7 @@ def create_app(
             elif attempt >= rule.retry.attempts or not is_retryable(result):
                 state = "dead_letter"
             else:
-                state = "pending"
+                state = "leased"
             store.add_forward(
                 event_id,
                 rule.name,
@@ -221,9 +256,39 @@ def create_app(
                 result.error,
                 attempt,
                 delivery_state=state,
+                delivery_claim=(claims[id(rule)]["id"], token),
             )
 
-        deliver(event, rule_list, http_client, record, sleep, clock, circuit=circuit, limits=limits)
+        deliver(
+            event, rule_list, http_client, record, wait_for_retry, clock,
+            circuit=circuit, limits=limits,
+            first_attempt=lambda rule: claims[id(rule)]["attempt"] + 1,
+            can_attempt=renew,
+        )
+        return True
+
+    def work(stop: Event) -> None:
+        while not stop.is_set():
+            try:
+                if run_claimed_deliveries():
+                    continue
+            except Exception as exc:
+                # The lease expires if this worker cannot finish. Avoid logging rule contents.
+                log.error("delivery worker error", extra={"error_type": type(exc).__name__})
+            stop.wait(DELIVERY_POLL_SECONDS)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        stop = Event()
+        worker = Thread(target=work, args=(stop,), name="hookscope-deliveries")
+        worker.start()
+        app.state.delivery_worker_running = True
+        try:
+            yield
+        finally:
+            stop.set()
+            await run_in_threadpool(worker.join)
+            app.state.delivery_worker_running = False
 
     def decorate_events(events: list[dict]) -> None:
         """Add what the event templates show: pretty body and the forward attempts."""
@@ -256,6 +321,7 @@ def create_app(
         version=__version__,
         description=API_DESCRIPTION,
         openapi_tags=OPENAPI_TAGS,
+        lifespan=lifespan,
     )
     errors.install(app)
     header_limit = (
@@ -393,10 +459,10 @@ def create_app(
         if challenge is not None:
             # Slack's endpoint verification handshake: echo the challenge, never forward it.
             return JSONResponse({"challenge": challenge}, status_code=200)
-        # Forward after responding so a slow target never delays the provider's delivery.
-        if to_forward:
-            background.add_task(run_forwards, event_id, to_forward)
-        # Runs after forwarding, and keeps at least the newest event, so this one survives.
+        # ASGI hosts without lifespan support can still claim and process this event after responding.
+        if to_forward and not getattr(app.state, "delivery_worker_running", False):
+            background.add_task(run_claimed_deliveries, event_id)
+        # Retention protects queued events even when their forwards have yet to run.
         background.add_task(purger.maybe_run)
         # Rejected events are still stored so they can be debugged in the UI.
         status_code = 401 if result.rejected else 202
