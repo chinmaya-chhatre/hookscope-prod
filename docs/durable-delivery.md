@@ -66,10 +66,14 @@ file and its backups as you would the forwarding configuration. Manual
 replay continues to use its existing path.
 The worker processes one event's due jobs at a time and preserves the
 ordering of their first attempts. It renews a five-minute lease before
-each attempt and extends it through retry delays. If a lease expires,
-another worker can claim the job and continue from the last recorded
-attempt. Attempts under an expired or replaced lease cannot update job
-state or append attempt history. Retry delays still run in the worker.
+each attempt. For a retryable result with attempts remaining, one
+transaction appends the attempt, sets the job back to pending, saves
+the next attempt time and clears the lease. Other due jobs can proceed
+while the retry waits. The next claim continues at the next attempt
+number. If a lease expires, another worker can claim the job. Attempts
+under an expired or replaced lease cannot update job state or append
+attempt history. ASGI hosts that disable lifespan use the inline
+background delivery fallback, which still waits between retries.
 
 ## Delivery guarantee
 

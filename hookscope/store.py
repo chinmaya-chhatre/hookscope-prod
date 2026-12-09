@@ -386,6 +386,7 @@ class EventStore:
         *,
         delivery_state: str | None = None,
         delivery_claim: tuple[int, str] | None = None,
+        delivery_next_attempt_at: float | None = None,
     ) -> int | None:
         with self._connect() as conn:
             if delivery_claim is not None:
@@ -393,11 +394,20 @@ class EventStore:
                 # Reject stale workers before either the job or its attempt history is changed.
                 updated = conn.execute(
                     "UPDATE deliveries SET attempt = ?, state = ?, "
+                    "next_attempt_at = COALESCE(?, next_attempt_at), "
                     "lease_token = CASE WHEN ? = 'leased' THEN lease_token END, "
                     "lease_expires_at = CASE WHEN ? = 'leased' THEN lease_expires_at END "
                     "WHERE id = ? AND state = 'leased' AND lease_token = ? "
                     f"AND lease_expires_at > {SQLITE_UNIX_TIME}",
-                    (attempt, delivery_state, delivery_state, delivery_state, delivery_id, token),
+                    (
+                        attempt,
+                        delivery_state,
+                        delivery_next_attempt_at,
+                        delivery_state,
+                        delivery_state,
+                        delivery_id,
+                        token,
+                    ),
                 )
                 if not updated.rowcount:
                     return None
@@ -416,7 +426,7 @@ class EventStore:
             return int(cur.lastrowid)
 
     def claim_deliveries(
-        self, token: str, now: int, lease_seconds: int, event_id: int | None = None
+        self, token: str, now: float, lease_seconds: int, event_id: int | None = None
     ) -> list[sqlite3.Row]:
         """Lease the due jobs for one event, or return an empty list when there is no work."""
         due = "((state = 'pending' AND next_attempt_at <= ?) OR (state = 'leased' AND lease_expires_at <= ?))"

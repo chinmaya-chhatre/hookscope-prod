@@ -232,3 +232,50 @@ def test_lifespan_worker_resumes_stored_snapshot_and_attempt_number(tmp_path):
         assert conn.execute(
             "SELECT state, lease_token, lease_expires_at FROM deliveries WHERE id = ?", (job["id"],)
         ).fetchone() == ("dead_letter", None, None)
+
+
+def test_worker_persists_retry_and_processes_other_jobs_before_it_is_due(tmp_path):
+    store = EventStore(str(tmp_path / "events.db"))
+    retry_rule = ForwardRule(
+        "retry",
+        "http://sink.test/retry",
+        retry=RetryPolicy(attempts=2, backoff_seconds=30, max_backoff_seconds=60),
+    )
+    other_rule = ForwardRule("other", "http://sink.test/other")
+    first = store.add("github", {}, "{}", "valid", "", select_deliveries=lambda event: [retry_rule.to_dict()])
+    second = store.add(
+        "github", {}, "{}", "valid", "", select_deliveries=lambda event: [other_rule.to_dict()]
+    )
+    requests = []
+
+    def target(request):
+        requests.append((request.url.path, request.headers["X-HookScope-Event-Id"]))
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"Retry-After": "45"})
+        return httpx.Response(204)
+
+    def no_sleep(delay):
+        pytest.fail(f"delivery worker slept for {delay}s")
+
+    started = time.time()
+    with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+        app = create_app(store=store, secrets={}, rules=[], http_client=outgoing, sleep=no_sleep)
+        with TestClient(app):
+            wait_for_forwards(store, second, 1)
+            with closing(sqlite3.connect(store.path)) as conn, conn:
+                state, attempt, due, token, expiry = conn.execute(
+                    "SELECT state, attempt, next_attempt_at, lease_token, lease_expires_at "
+                    "FROM deliveries WHERE event_id = ?",
+                    (first,),
+                ).fetchone()
+                assert (state, attempt, token, expiry) == ("pending", 1, None, None)
+                assert due >= started + 45
+                assert store.claim_deliveries("too-early", due - 0.001, 30, first) == []
+                conn.execute("UPDATE deliveries SET next_attempt_at = ? WHERE event_id = ?", (0, first))
+            wait_for_forwards(store, first, 2)
+
+    assert requests == [("/retry", str(first)), ("/other", str(second)), ("/retry", str(first))]
+    assert [(row["attempt"], row["status_code"]) for row in store.list_forwards(first)] == [
+        (1, 429),
+        (2, 204),
+    ]

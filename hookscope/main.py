@@ -39,6 +39,7 @@ from .rules import (
     RetryPolicy,
     deliver,
     event_type,
+    forward_attempts,
     forward_event,
     forward_request,
     is_dead_letter,
@@ -196,7 +197,8 @@ def create_app(
 
     def run_claimed_deliveries(event_id: int | None = None) -> bool:
         token = uuid4().hex
-        jobs = store.claim_deliveries(token, int(time.time()), DELIVERY_LEASE_SECONDS, event_id)
+        inline = event_id is not None
+        jobs = store.claim_deliveries(token, time.time(), DELIVERY_LEASE_SECONDS, event_id)
         if not jobs:
             return False
         event_id = jobs[0]["event_id"]
@@ -227,7 +229,8 @@ def create_app(
             if store.renew_deliveries(token, DELIVERY_LEASE_SECONDS + math.ceil(delay)):
                 sleep(delay)
 
-        def record(rule: ForwardRule, attempt: int, result: ReplayResult) -> None:
+        def record(rule: ForwardRule, attempt: int, result: ReplayResult, delay: float | None = None) -> None:
+            next_attempt_at = None if delay is None else time.time() + delay
             log.log(
                 logging.INFO if result.ok else logging.WARNING,
                 "forward attempt",
@@ -246,7 +249,7 @@ def create_app(
             elif attempt >= rule.retry.attempts or not is_retryable(result):
                 state = "dead_letter"
             else:
-                state = "leased"
+                state = "leased" if inline else "pending"
             store.add_forward(
                 event_id,
                 rule.name,
@@ -257,14 +260,38 @@ def create_app(
                 attempt,
                 delivery_state=state,
                 delivery_claim=(claims[id(rule)]["id"], token),
+                delivery_next_attempt_at=next_attempt_at,
             )
 
-        deliver(
-            event, rule_list, http_client, record, wait_for_retry, clock,
-            circuit=circuit, limits=limits,
-            first_attempt=lambda rule: claims[id(rule)]["attempt"] + 1,
-            can_attempt=renew,
-        )
+        if inline:
+            # Preserve synchronous background delivery for ASGI hosts without lifespan.
+            deliver(
+                event,
+                rule_list,
+                http_client,
+                record,
+                wait_for_retry,
+                clock,
+                circuit=circuit,
+                limits=limits,
+                first_attempt=lambda rule: claims[id(rule)]["attempt"] + 1,
+                can_attempt=renew,
+            )
+        else:
+            for rule in rule_list:
+                if not renew():
+                    break
+                attempt, result, delay = next(
+                    forward_attempts(
+                        event,
+                        rule,
+                        http_client,
+                        circuit=circuit,
+                        limits=limits,
+                        first_attempt=claims[id(rule)]["attempt"] + 1,
+                    )
+                )
+                record(rule, attempt, result, delay)
         return True
 
     def work(stop: Event) -> None:
