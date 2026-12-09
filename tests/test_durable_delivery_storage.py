@@ -1,8 +1,11 @@
 import json
 import sqlite3
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from textwrap import dedent
 from threading import Barrier, Event
 
 import httpx
@@ -232,6 +235,99 @@ def test_lifespan_worker_resumes_stored_snapshot_and_attempt_number(tmp_path):
         assert conn.execute(
             "SELECT state, lease_token, lease_expires_at FROM deliveries WHERE id = ?", (job["id"],)
         ).fetchone() == ("dead_letter", None, None)
+
+
+def test_startup_recovers_pending_jobs_and_expired_claim_after_process_exit(tmp_path):
+    path = tmp_path / "events.db"
+    witness = tmp_path / "sent.json"
+    store = EventStore(str(path))
+    rule = ForwardRule("support", "http://sink.test/support")
+
+    def enqueue():
+        return store.add(
+            "github", {}, "{}", "valid", "",
+            select_deliveries=lambda event: [rule.to_dict()],
+        )
+
+    interrupted = enqueue()
+    # Exit inside the real worker's outbound request, before it can commit the result
+    # or run lifespan cleanup. The mock records what the receiver saw.
+    child = subprocess.run(
+        [
+            sys.executable, "-c",
+            dedent(
+                """
+                import json
+                import os
+                import sys
+                from pathlib import Path
+                from threading import Event
+
+                import httpx
+                from fastapi.testclient import TestClient
+
+                from hookscope.main import create_app
+                from hookscope.store import EventStore
+
+                def target(request):
+                    Path(sys.argv[2]).write_text(json.dumps([
+                        request.url.path, request.headers["X-HookScope-Event-Id"],
+                    ]))
+                    os._exit(23)
+
+                store = EventStore(sys.argv[1])
+                with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+                    app = create_app(store=store, secrets={}, rules=[], http_client=outgoing)
+                    with TestClient(app):
+                        Event().wait(5)
+                """
+            ),
+            str(path), str(witness),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert child.returncode == 23, child.stderr
+    assert json.loads(witness.read_text()) == ["/support", str(interrupted)]
+    assert store.list_forwards(interrupted) == []
+    pending = enqueue()
+    future = enqueue()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        claim = conn.execute(
+            "SELECT id, state, attempt, lease_token, lease_expires_at FROM deliveries WHERE event_id = ?",
+            (interrupted,),
+        ).fetchone()
+        assert claim[1:3] == ("leased", 0)
+        assert claim[3] and claim[4] > time.time()
+        conn.execute(
+            "UPDATE deliveries SET next_attempt_at = ? WHERE event_id = ?", (time.time() + 3600, future)
+        )
+
+    reopened = EventStore(str(path))
+    requests = []
+
+    def target(request):
+        requests.append((request.url.path, request.headers["X-HookScope-Event-Id"]))
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+        app = create_app(store=reopened, secrets={}, rules=[], http_client=outgoing)
+        with TestClient(app):
+            wait_for_forwards(reopened, pending)
+            assert requests == [("/support", str(pending))]
+            assert reopened.list_forwards(interrupted) == []
+            # Advance the persisted expiry boundary without waiting out a five-minute lease.
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("UPDATE deliveries SET lease_expires_at = 0 WHERE id = ?", (claim[0],))
+            wait_for_forwards(reopened, interrupted)
+
+    assert requests == [("/support", str(pending)), ("/support", str(interrupted))]
+    assert [(row["attempt"], row["status_code"]) for row in reopened.list_forwards(interrupted)] == [(1, 204)]
+    assert reopened.list_forwards(future) == []
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute(
+            "SELECT id, state, attempt, lease_token, lease_expires_at FROM deliveries WHERE event_id = ?",
+            (interrupted,),
+        ).fetchone() == (claim[0], "completed", 1, None, None)
 
 
 def test_worker_persists_retry_and_processes_other_jobs_before_it_is_due(tmp_path):

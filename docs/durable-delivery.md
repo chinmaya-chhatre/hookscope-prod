@@ -70,9 +70,12 @@ each attempt. For a retryable result with attempts remaining, one
 transaction appends the attempt, sets the job back to pending, saves
 the next attempt time and clears the lease. Other due jobs can proceed
 while the retry waits. The next claim continues at the next attempt
-number. If a lease expires, another worker can claim the job. Attempts
-under an expired or replaced lease cannot update job state or append
-attempt history. ASGI hosts that disable lifespan use the inline
+number. On startup the worker immediately polls for due pending jobs and expired
+leases. It leaves future retries and unexpired leases alone, including leases
+held by another running process. If the previous process exited abruptly,
+the job becomes eligible when its lease expires. A restarted worker resumes
+with the stored rule and attempt count. Attempts under an expired or replaced
+lease cannot update job state or append attempt history. ASGI hosts that disable lifespan use the inline
 background delivery fallback, which still waits between retries.
 
 ## Delivery guarantee
