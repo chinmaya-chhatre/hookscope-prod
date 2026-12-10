@@ -75,8 +75,16 @@ leases. It leaves future retries and unexpired leases alone, including leases
 held by another running process. If the previous process exited abruptly,
 the job becomes eligible when its lease expires. A restarted worker resumes
 with the stored rule and attempt count. Attempts under an expired or replaced
-lease cannot update job state or append attempt history. ASGI hosts that disable lifespan use the inline
-background delivery fallback, which still waits between retries.
+lease cannot update job state or append attempt history. ASGI hosts that
+disable lifespan use the inline background delivery fallback, which still
+waits between retries.
+
+During graceful server shutdown, the delivery worker finishes and records
+its current attempt, then releases any unsent jobs in its claimed batch.
+Released jobs keep their attempt counts and scheduled times, so another
+worker can pick them up as soon as they are due. Shutdown waits for the
+active request to return. Allow the process enough time to shut down before
+forcing it to exit. After a forced exit, the lease expiry rules still apply.
 
 ## Delivery guarantee
 

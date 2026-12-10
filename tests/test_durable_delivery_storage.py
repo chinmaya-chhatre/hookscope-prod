@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from hookscope import main as hookscope_main
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule, RetryPolicy
 from hookscope.store import EventStore
@@ -375,3 +376,61 @@ def test_worker_persists_retry_and_processes_other_jobs_before_it_is_due(tmp_pat
         (1, 429),
         (2, 204),
     ]
+
+
+@pytest.mark.parametrize("status", [204, 503])
+def test_shutdown_finishes_current_attempt_and_releases_unsent_claims(tmp_path, monkeypatch, status):
+    store = EventStore(str(tmp_path / "events.db"))
+    first = ForwardRule("first", "http://sink.test/first", retry=RetryPolicy(2, 30, 60))
+    second = ForwardRule("second", "http://sink.test/second")
+    event = store.add(
+        "github", {}, "{}", "valid", "",
+        select_deliveries=lambda event: [first.to_dict(), second.to_dict()],
+    )
+    other = store.add(
+        "github", {}, "{}", "valid", "", select_deliveries=lambda event: [second.to_dict()],
+    )
+    assert store.claim_deliveries("other-worker", time.time(), 300, other)
+    sending = Event()
+    shutdown_started = Event()
+    requests = []
+
+    def target(request):
+        requests.append(request.url.path)
+        if request.url.path == "/first":
+            sending.set()
+            assert shutdown_started.wait(5)
+            return httpx.Response(status)
+        return httpx.Response(204)
+
+    join_worker = hookscope_main.run_in_threadpool
+
+    async def observe_shutdown(join):
+        shutdown_started.set()
+        await join_worker(join)
+
+    monkeypatch.setattr(hookscope_main, "run_in_threadpool", observe_shutdown)
+    with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+        app = create_app(store=store, secrets={}, rules=[], http_client=outgoing)
+        with TestClient(app):
+            assert sending.wait(5)
+
+        assert requests == ["/first"]
+        assert [(row["attempt"], row["status_code"]) for row in store.list_forwards(event)] == [(1, status)]
+        with closing(sqlite3.connect(store.path)) as conn:
+            jobs = conn.execute(
+                "SELECT state, attempt, lease_token, lease_expires_at, next_attempt_at "
+                "FROM deliveries ORDER BY id"
+            ).fetchall()
+        assert jobs[0][:4] == ("completed" if status == 204 else "pending", 1, None, None)
+        if status == 503:
+            assert jobs[0][4] > time.time()
+        assert jobs[1][:4] == ("pending", 0, None, None)
+        assert jobs[2][:3] == ("leased", 0, "other-worker")
+
+        reopened = EventStore(store.path)
+        restarted = create_app(store=reopened, secrets={}, rules=[], http_client=outgoing)
+        with TestClient(restarted):
+            wait_for_forwards(reopened, event, 2)
+        assert requests == ["/first", "/second"]
+        assert reopened.list_forwards(other) == []

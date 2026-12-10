@@ -461,6 +461,16 @@ class EventStore:
             )
             return bool(updated.rowcount)
 
+    def release_deliveries(self, token: str) -> None:
+        """Return this worker's unfinished claims to the queue without changing their schedule."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE deliveries SET state = 'pending', lease_token = NULL, lease_expires_at = NULL "
+                "WHERE state = 'leased' AND lease_token = ? "
+                f"AND lease_expires_at > {SQLITE_UNIX_TIME}",
+                (token,),
+            )
+
     def expire_delivery(self, delivery_id: int, token: str) -> None:
         with self._connect() as conn:
             conn.execute(

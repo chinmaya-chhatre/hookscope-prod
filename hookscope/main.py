@@ -195,7 +195,7 @@ def create_app(
     rule_lock = RLock()
     purger = Purger(store, settings.retention if retention is None else retention, clock)
 
-    def run_claimed_deliveries(event_id: int | None = None) -> bool:
+    def run_claimed_deliveries(event_id: int | None = None, *, stop: Event | None = None) -> bool:
         token = uuid4().hex
         inline = event_id is not None
         jobs = store.claim_deliveries(token, time.time(), DELIVERY_LEASE_SECONDS, event_id)
@@ -281,6 +281,9 @@ def create_app(
             for rule in rule_list:
                 if not renew():
                     break
+                if stop is not None and stop.is_set():
+                    store.release_deliveries(token)
+                    break
                 attempt, result, delay = next(
                     forward_attempts(
                         event,
@@ -297,7 +300,7 @@ def create_app(
     def work(stop: Event) -> None:
         while not stop.is_set():
             try:
-                if run_claimed_deliveries():
+                if run_claimed_deliveries(stop=stop):
                     continue
             except Exception as exc:
                 # The lease expires if this worker cannot finish. Avoid logging rule contents.
