@@ -4,7 +4,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from textwrap import dedent
 from threading import Barrier, Event
 
@@ -434,3 +434,28 @@ def test_shutdown_finishes_current_attempt_and_releases_unsent_claims(tmp_path, 
             wait_for_forwards(reopened, event, 2)
         assert requests == ["/first", "/second"]
         assert reopened.list_forwards(other) == []
+
+
+@pytest.mark.parametrize("use_lifespan", [True, False])
+def test_large_event_drains_in_bounded_delivery_batches(tmp_path, use_lifespan):
+    store = EventStore(str(tmp_path / "events.db"))
+    rules = [ForwardRule(f"sink-{i}", f"http://sink.test/{i}") for i in range(19)]
+    observed = []
+
+    def target(request):
+        with closing(sqlite3.connect(store.path)) as conn:
+            leased = conn.execute("SELECT COUNT(*) FROM deliveries WHERE state = 'leased'").fetchone()[0]
+        observed.append((request.url.path, leased))
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+        app = create_app(store=store, secrets={}, rules=rules, http_client=outgoing, admin_password=None)
+        client = TestClient(app)
+        with client if use_lifespan else nullcontext(client):
+            response = client.post("/hooks/github", json={})
+            assert response.status_code == 202
+            event_id = response.json()["id"]
+            wait_for_forwards(store, event_id, len(rules))
+
+    assert observed == list(zip([f"/{i}" for i in range(19)], [*range(16, 0, -1), 3, 2, 1], strict=True))
+    assert store.queue_depth() == 0

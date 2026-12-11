@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Event, Lock, RLock, Thread
 from typing import Annotated
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -193,6 +193,7 @@ def create_app(
     circuit = CircuitBreaker(clock, status_is_retryable)
     limits = ForwardLimits(clock)
     rule_lock = RLock()
+    inline_delivery_lock = Lock()
     purger = Purger(store, settings.retention if retention is None else retention, clock)
 
     def run_claimed_deliveries(event_id: int | None = None, *, stop: Event | None = None) -> bool:
@@ -296,6 +297,12 @@ def create_app(
                 )
                 record(rule, attempt, result, delay)
         return True
+
+    def run_inline_deliveries(event_id: int) -> None:
+        # Without a lifespan worker, keep the same per-app bound on active jobs.
+        with inline_delivery_lock:
+            while run_claimed_deliveries(event_id):
+                pass
 
     def work(stop: Event) -> None:
         while not stop.is_set():
@@ -491,7 +498,7 @@ def create_app(
             return JSONResponse({"challenge": challenge}, status_code=200)
         # ASGI hosts without lifespan support can still claim and process this event after responding.
         if to_forward and not getattr(app.state, "delivery_worker_running", False):
-            background.add_task(run_claimed_deliveries, event_id)
+            background.add_task(run_inline_deliveries, event_id)
         # Retention protects queued events even when their forwards have yet to run.
         background.add_task(purger.maybe_run)
         # Rejected events are still stored so they can be debugged in the UI.

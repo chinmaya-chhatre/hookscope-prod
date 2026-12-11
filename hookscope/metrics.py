@@ -1,8 +1,8 @@
 """Prometheus metrics in the text exposition format.
 
 Counts are read from the event store on each scrape rather than kept in memory, so
-they survive restarts and agree with what the dashboard shows. They only go down if
-stored events are deleted, which Prometheus treats as a counter reset.
+they survive restarts and agree with what the dashboard shows. Deleting stored events
+can reset counters. Gauges reflect current state.
 """
 
 from __future__ import annotations
@@ -72,6 +72,12 @@ def render(
         "counter",
         "Forward attempts by rule and outcome (success means a 2xx response).",
         [(_labels(rule=rule, outcome=outcome), count) for rule, outcome, count in sorted(forwards)],
+    )
+    lines += _family(
+        "hookscope_queue_depth",
+        "gauge",
+        "Outstanding forwarding jobs, including delayed retries and leased jobs.",
+        [("", store.queue_depth())],
     )
     lines += _family(
         "hookscope_dead_letters",

@@ -64,11 +64,13 @@ challenges are captured without jobs. Each job stores the selected rule's
 definition, including environment variable references. Protect the SQLite
 file and its backups as you would the forwarding configuration. Manual
 replay continues to use its existing path.
-The worker processes one event's due jobs at a time and preserves the
-ordering of their first attempts. It renews a five-minute lease before
-each attempt. For a retryable result with attempts remaining, one
-transaction appends the attempt, sets the job back to pending, saves
-the next attempt time and clears the lease. Other due jobs can proceed
+The worker claims at most 16 due jobs from one event at a time, in delivery
+order, and sends one request at a time. Unclaimed jobs stay in SQLite until
+the worker is ready for another batch. The limit is per worker process.
+Ingress can continue accepting new jobs while a destination is slow.
+The worker renews a five-minute lease before each attempt. For a retryable
+result with attempts remaining, one transaction appends the attempt, sets
+the job back to pending, saves the next attempt time and clears the lease. Other due jobs can proceed
 while the retry waits. The next claim continues at the next attempt
 number. On startup the worker immediately polls for due pending jobs and expired
 leases. It leaves future retries and unexpired leases alone, including leases
@@ -85,6 +87,12 @@ Released jobs keep their attempt counts and scheduled times, so another
 worker can pick them up as soon as they are due. Shutdown waits for the
 active request to return. Allow the process enough time to shut down before
 forcing it to exit. After a forced exit, the lease expiry rules still apply.
+
+The Prometheus gauge `hookscope_queue_depth` counts pending and leased jobs,
+including retries scheduled for the future and jobs with expired leases
+awaiting recovery. Completed jobs, dead letters and jobs marked expired are
+excluded. The gauge is zero when no work is outstanding. A sustained increase
+can indicate that deliveries are arriving faster than the worker can finish them.
 
 ## Delivery guarantee
 

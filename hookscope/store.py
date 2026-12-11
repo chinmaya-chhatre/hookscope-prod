@@ -78,6 +78,7 @@ CREATE INDEX IF NOT EXISTS events_source_id ON events(source, id);
 
 JOURNAL_MODES = ("wal", "delete")
 DEFAULT_BUSY_TIMEOUT_MS = 5000
+DELIVERY_BATCH_SIZE = 16
 SQLITE_UNIX_TIME = "CAST(strftime('%s', 'now') AS INTEGER)"
 
 
@@ -428,7 +429,7 @@ class EventStore:
     def claim_deliveries(
         self, token: str, now: float, lease_seconds: int, event_id: int | None = None
     ) -> list[sqlite3.Row]:
-        """Lease the due jobs for one event, or return an empty list when there is no work."""
+        """Lease a bounded batch of due jobs for one event in delivery order."""
         due = "((state = 'pending' AND next_attempt_at <= ?) OR (state = 'leased' AND lease_expires_at <= ?))"
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -442,8 +443,8 @@ class EventStore:
                 event_id = row["event_id"]
             rows = conn.execute(
                 f"SELECT id, event_id, attempt, rule_definition FROM deliveries "
-                f"WHERE event_id = ? AND {due} ORDER BY id",
-                (event_id, now, now),
+                f"WHERE event_id = ? AND {due} ORDER BY id LIMIT ?",
+                (event_id, now, now, DELIVERY_BATCH_SIZE),
             ).fetchall()
             conn.executemany(
                 "UPDATE deliveries SET state = 'leased', lease_token = ?, lease_expires_at = ? "
@@ -521,6 +522,13 @@ class EventStore:
     def count(self) -> int:
         with self._connect() as conn:
             return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+    def queue_depth(self) -> int:
+        """Count outstanding jobs, including delayed retries and leased jobs."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM deliveries WHERE state IN ('pending', 'leased')"
+            ).fetchone()[0]
 
     def delivery_counts(self) -> list[tuple[str, str, int]]:
         """Stored deliveries per (source, verification)."""
