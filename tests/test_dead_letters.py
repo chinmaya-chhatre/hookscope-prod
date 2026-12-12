@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule, RetryPolicy, is_dead_letter
 from hookscope.store import EventStore
+from tests.delivery_helpers import wait_for_forwards
 
 
 def _client(tmp_path, statuses: dict[str, list[int]], rules: list[ForwardRule]):
@@ -62,12 +63,14 @@ def test_resend_success_removes_the_dead_letter(tmp_path):
 
     resp = client.post(f"/api/events/{event_id}/forwards/a/resend")
 
-    assert resp.status_code == 200
-    assert resp.json()["ok"] is True
-    assert resp.json()["attempt"] == 2
+    assert resp.status_code == 202
+    assert resp.json() == {"delivery_id": 2, "event_id": event_id, "rule": "a", "state": "queued"}
     assert client.get("/api/dead-letters").json() == []
     with closing(sqlite3.connect(store.path)) as conn:
-        assert conn.execute("SELECT state, attempt FROM deliveries").fetchone() == ("completed", 2)
+        assert conn.execute("SELECT state, attempt FROM deliveries ORDER BY id").fetchall() == [
+            ("dead_letter", 1),
+            ("completed", 2),
+        ]
     stored = client.get(f"/api/events/{event_id}/forwards").json()
     attempts = [(f["attempt"], f["status_code"]) for f in stored]
     assert attempts == [(1, 503), (2, 200)]
@@ -79,13 +82,13 @@ def test_resend_failure_keeps_it_dead_and_counts_the_attempt(tmp_path):
 
     resp = client.post(f"/api/events/{event_id}/forwards/a/resend")
 
-    assert resp.status_code == 200
-    assert resp.json()["ok"] is False
+    assert resp.status_code == 202
+    assert resp.json()["state"] == "queued"
     dead = client.get("/api/dead-letters").json()
     assert [(d["rule"], d["attempt"]) for d in dead] == [("a", 2)]
 
 
-def test_resend_unreachable_target_is_502(tmp_path):
+def test_resend_unreachable_target_is_recorded_in_history(tmp_path):
     def handler(request):
         raise httpx.ConnectError("refused")
 
@@ -97,8 +100,12 @@ def test_resend_unreachable_target_is_502(tmp_path):
 
     resp = client.post(f"/api/events/{event_id}/forwards/a/resend")
 
-    assert resp.status_code == 502
-    assert resp.json()["attempt"] == 2
+    assert resp.status_code == 202
+    result = client.get(f"/api/events/{event_id}/forwards").json()[-1]
+    assert result["attempt"] == 2
+    assert result["status_code"] is None
+    assert result["error"]
+    assert client.get("/api/dead-letters").json()[0]["attempt"] == 2
 
 
 def test_resend_errors(tmp_path):
@@ -183,3 +190,55 @@ def test_historical_resends_are_reflected_after_upgrade(tmp_path):
 
     dead = client.get("/api/dead-letters").json()
     assert [(d["rule"], d["attempt"]) for d in dead] == [("b", 2)]
+
+
+def test_queued_resend_survives_restart_and_uses_rule_snapshot(tmp_path):
+    old = ForwardRule("a", "http://old.test/")
+    client, store = _client(tmp_path, {"old": [500]}, [old])
+    event_id = client.post("/hooks/generic", content=b'{"captured":true}').json()["id"]
+    current = ForwardRule("a", "http://current.test/", retry=RetryPolicy(attempts=4))
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        # A manual re-send schedules exactly one additional attempt, even for retryable errors.
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        app = create_app(store=store, secrets={}, http_client=http, rules=[current])
+        # Leave consumption paused so the request can be checked independently of delivery.
+        app.state.delivery_worker_running = True
+        path = f"/api/events/{event_id}/forwards/a/resend"
+        client = TestClient(app)
+        receipt = client.post(path)
+        assert receipt.status_code == 202
+        duplicate = client.post(path)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["error"]["code"] == "delivery_in_progress"
+        assert requests == []
+        assert len(store.list_forwards(event_id)) == 1
+        assert store.queue_depth() == 1
+
+        reopened = EventStore(store.path)
+        app = create_app(store=reopened, secrets={}, http_client=http, rules=[])
+        with TestClient(app) as restarted:
+            wait_for_forwards(reopened, event_id, count=2)
+            latest = restarted.get("/api/dead-letters").json()[0]
+            assert (latest["attempt"], latest["status_code"], latest["resendable"]) == (2, 503, False)
+        assert len(requests) == 1
+        assert str(requests[0].url) == "http://current.test/"
+        assert requests[0].content == b'{"captured":true}'
+        assert requests[0].headers["X-HookScope-Event-Id"] == str(event_id)
+        assert reopened.queue_depth() == 0
+
+
+def test_legacy_forward_can_be_queued_for_resend(tmp_path):
+    client, store = _client(tmp_path, {"a": [200]}, [ForwardRule("a", "http://a.test/")])
+    event_id = store.add("generic", {}, "{}", "no_secret", "")
+    store.add_forward(event_id, "a", "http://a.test/", 404, 1, attempt=7)
+
+    assert client.post(f"/api/events/{event_id}/forwards/a/resend").status_code == 202
+    assert [(f["attempt"], f["status_code"]) for f in store.list_forwards(event_id)] == [
+        (7, 404),
+        (8, 200),
+    ]

@@ -40,7 +40,6 @@ from .rules import (
     deliver,
     event_type,
     forward_attempts,
-    forward_event,
     forward_request,
     is_dead_letter,
     is_retryable,
@@ -722,38 +721,31 @@ def create_app(
     @app.post(
         "/api/events/{event_id}/forwards/{rule_name}/resend",
         tags=["forwarding"],
-        summary="Re-send a forward",
-        responses={
-            200: {"model": ResendOut},
-            502: {"model": ResendOut, "description": "The target could not be reached."},
-            **error_responses(404, 409),
-        },
+        summary="Queue a re-send of a forward",
+        status_code=202,
+        response_model=ResendOut,
+        responses=error_responses(404, 409),
     )
-    def resend_forward(event_id: EventId, rule_name: str) -> JSONResponse:
-        event = store.get(event_id)
-        if event is None:
+    def resend_forward(event_id: EventId, rule_name: str, background: BackgroundTasks) -> dict:
+        if store.get(event_id) is None:
             raise ApiError(404, "event_not_found", "event not found")
         rule = next((r for r in rules if r.name == rule_name), None)
         if rule is None:
             raise ApiError(404, "rule_not_found", f"unknown rule '{rule_name}'")
         if not rule.enabled:
             raise ApiError(409, "rule_disabled", "enable the rule before re-sending a forward")
-        history = [f for f in store.list_forwards(event_id) if f["rule"] == rule_name]
-        if not history:
+        delivery = store.enqueue_resend(event_id, rule.to_dict(), time.time())
+        if delivery == "event_not_found":
+            raise ApiError(404, "event_not_found", "event not found")
+        if delivery == "delivery_in_progress":
+            raise ApiError(409, "delivery_in_progress", "a delivery is already queued or in progress")
+        if delivery == "forward_not_found":
             raise ApiError(
                 404, "forward_not_found", f"event {event_id} was never forwarded by rule '{rule_name}'"
             )
-        result = forward_event(event, rule, http_client, circuit=circuit, limits=limits)
-        attempt = history[-1]["attempt"] + 1
-        store.add_forward(
-            event_id, rule.name, rule.target_url, result.status_code, result.elapsed_ms, result.error,
-            attempt,
-            resend_ok=result.ok,
-        )
-        return JSONResponse(
-            {**result.to_dict(), "rule": rule.name, "attempt": attempt},
-            status_code=502 if result.status_code is None else 200,
-        )
+        if not getattr(app.state, "delivery_worker_running", False):
+            background.add_task(run_inline_deliveries, event_id)
+        return {"delivery_id": delivery, "event_id": event_id, "rule": rule.name, "state": "queued"}
 
     @app.get(
         "/api/rules",

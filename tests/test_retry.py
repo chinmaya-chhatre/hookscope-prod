@@ -82,7 +82,8 @@ def test_transient_failures_are_retried_with_exponential_backoff(tmp_path):
     assert clock.sleeps == [2.0, 4.0, 8.0]
     assert script.event_ids == [str(event_id)] * 4
 
-    assert client.post(f"/api/events/{event_id}/forwards/a/resend").status_code == 200
+    assert client.post(f"/api/events/{event_id}/forwards/a/resend").status_code == 202
+    assert _forwards(client, event_id)[-1] == ("a", 5, 200)
     other_id = client.post("/hooks/generic", content=b"{}").json()["id"]
     assert other_id != event_id
     assert script.event_ids == [str(event_id)] * 5 + [str(other_id)]

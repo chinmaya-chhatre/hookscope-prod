@@ -94,11 +94,18 @@ def test_rule_retries_and_manual_resend_share_the_target_circuit(tmp_path):
             )
 
             resend = f"/api/events/{event}/forwards/first/resend"
-            assert client.post(resend).status_code == 502
+            assert client.post(resend).status_code == 202
+            wait_for_forwards(store, event, 7)
+            history = client.get(f"/api/events/{event}/forwards").json()
+            assert history[-1]["error"] == CIRCUIT_OPEN_ERROR
+            assert history[-1]["status_code"] is None
             assert len(requests) == 5
             now += 30
-            assert client.post(resend).json()["status_code"] == 200
-            assert client.post(resend).json()["status_code"] == 200
+            for count in (8, 9):
+                assert client.post(resend).status_code == 202
+                wait_for_forwards(store, event, count)
+                history = client.get(f"/api/events/{event}/forwards").json()
+                assert history[-1]["status_code"] == 200
             assert requests[-2:] == ["first", "first"]
 
 

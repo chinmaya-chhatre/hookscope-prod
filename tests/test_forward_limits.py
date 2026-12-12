@@ -101,10 +101,14 @@ def test_retries_and_manual_resends_share_rule_budget(tmp_path):
                 for row in client.get("/api/dead-letters").json()
             )
             resend = f"/api/events/{event_id}/forwards/limited/resend"
-            assert client.post(resend).json()["error"] == RATE_LIMIT_ERROR
+            assert client.post(resend).status_code == 202
+            wait_for_forwards(store, event_id, 4)
+            assert client.get(f"/api/events/{event_id}/forwards").json()[-1]["error"] == RATE_LIMIT_ERROR
             assert attempts == ["limited", "other"]
             advance(1)
-            assert client.post(resend).json()["status_code"] == 200
+            assert client.post(resend).status_code == 202
+            wait_for_forwards(store, event_id, 5)
+            assert client.get(f"/api/events/{event_id}/forwards").json()[-1]["status_code"] == 200
             assert attempts == ["limited", "other", "limited"]
 
 

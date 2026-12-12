@@ -9,6 +9,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -376,6 +377,38 @@ class EventStore:
             rows = conn.execute(query, params).fetchall()
         return [_to_dict(r) for r in rows]
 
+    def enqueue_resend(
+        self, event_id: int, definition: dict, now: float
+    ) -> int | Literal["event_not_found", "forward_not_found", "delivery_in_progress"]:
+        """Queue exactly one additional attempt, serialized against claims and other resends."""
+        rule = definition["name"]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM events WHERE id = ?", (event_id,)).fetchone() is None:
+                return "event_not_found"
+            active = conn.execute(
+                "SELECT 1 FROM deliveries WHERE event_id = ? AND rule = ? "
+                "AND state IN ('pending', 'leased') LIMIT 1",
+                (event_id, rule),
+            ).fetchone()
+            if active is not None:
+                return "delivery_in_progress"
+            previous = conn.execute(
+                "SELECT attempt FROM forwards WHERE event_id = ? AND rule = ? ORDER BY id DESC LIMIT 1",
+                (event_id, rule),
+            ).fetchone()
+            if previous is None:
+                return "forward_not_found"
+            attempt = previous["attempt"]
+            # The worker uses absolute attempt numbers. Allow one more without resetting history.
+            snapshot = {**definition, "retry": {**definition["retry"], "attempts": attempt + 1}}
+            row = conn.execute(
+                "INSERT INTO deliveries (event_id, rule, attempt, next_attempt_at, rule_definition) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (event_id, rule, attempt, now, json.dumps(snapshot)),
+            )
+            return int(row.lastrowid)
+
     def add_forward(
         self,
         event_id: int,
@@ -389,7 +422,6 @@ class EventStore:
         delivery_state: str | None = None,
         delivery_claim: tuple[int, str] | None = None,
         delivery_next_attempt_at: float | None = None,
-        resend_ok: bool | None = None,
     ) -> int | None:
         with self._connect() as conn:
             if delivery_claim is not None:
@@ -425,15 +457,6 @@ class EventStore:
                     "UPDATE deliveries SET attempt = ?, state = ? "
                     "WHERE event_id = ? AND rule = ? AND state = 'pending'",
                     (attempt, delivery_state, event_id, rule),
-                )
-            if resend_ok is not None:
-                # Synchronous resends change terminal outcomes without changing an active lease.
-                conn.execute(
-                    "UPDATE deliveries SET attempt = ?, state = ? "
-                    "WHERE id = (SELECT id FROM deliveries WHERE event_id = ? AND rule = ? "
-                    "ORDER BY id DESC LIMIT 1) "
-                    "AND state IN ('completed', 'dead_letter') AND attempt <= ?",
-                    (attempt, "completed" if resend_ok else "dead_letter", event_id, rule, attempt),
                 )
             return int(cur.lastrowid)
 

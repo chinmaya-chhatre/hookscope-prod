@@ -102,11 +102,16 @@ stored rule. Changes to a rule's retry settings do not reclassify those
 jobs. Pending retries, leased jobs and expired jobs are excluded. The
 current rule controls whether the dashboard offers Re-send.
 
-The existing synchronous Re-send action records its result in the attempt
-history and updates the terminal queue state together. A successful resend
-clears the dead letter. Older events without queue jobs remain visible
-using their attempt history. For terminal jobs whose earlier synchronous
-resend was recorded only in the history, the latest resend result is shown.
+Re-send queues one additional attempt through the same worker. It stores the
+current rule snapshot and continues the event and rule's existing attempt
+numbering. The API acknowledges the committed job with HTTP 202. The forward
+history shows the result after the worker records it. A failed attempt becomes
+a dead letter again. A second request for the same event and rule receives HTTP
+409 while a delivery is pending or leased.
+
+Older events without queue jobs remain visible using their attempt history.
+For terminal jobs whose earlier synchronous resend was recorded only in the
+history, the latest resend result is shown.
 
 ## Delivery guarantee
 

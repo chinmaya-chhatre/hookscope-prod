@@ -101,7 +101,8 @@ def test_api_pause_resume_restart_and_manual_resend(tmp_path, monkeypatch):
             assert client.post("/hooks/generic", json={}).json()["forwarded_to"] == []
             assert len(calls) == 1
             assert client.put("/api/rules/paused", json=definition(enabled=True)).status_code == 200
-            assert client.post(f"/api/events/{event_id}/forwards/paused/resend").status_code == 200
+            assert client.post(f"/api/events/{event_id}/forwards/paused/resend").status_code == 202
+            wait_for_forwards(restored, event_id, 2)
             assert len(calls) == 2
         assert len(store.stored_rules()) == 1
 

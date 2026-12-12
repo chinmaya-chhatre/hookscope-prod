@@ -211,19 +211,19 @@
     const result = row.querySelector(".dead-result");
     button.addEventListener("click", async () => {
       button.disabled = true;
-      result.textContent = " Sending…";
+      result.textContent = " Queueing…";
       try {
         const resp = await fetch(
           `/api/events/${row.dataset.eventId}/forwards/${encodeURIComponent(row.dataset.rule)}/resend`,
           { method: "POST" });
         const data = await resp.json();
-        if (resp.ok && data.ok) {
-          location.reload();
+        if (resp.status === 202) {
+          result.className = "dead-result";
+          result.textContent = " Queued. Refresh to see the delivery outcome.";
           return;
         }
         result.className = "dead-result fwd-err";
-        result.textContent = data.error && data.error.message ? ` ${data.error.message}`
-          : data.status_code === null ? ` No response: ${data.error}` : ` HTTP ${data.status_code}`;
+        result.textContent = data.error?.message ? ` ${data.error.message}` : ` HTTP ${resp.status}`;
       } catch (err) {
         result.className = "dead-result fwd-err";
         result.textContent = ` Re-send failed: ${err}`;

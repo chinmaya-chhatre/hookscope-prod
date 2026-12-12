@@ -172,9 +172,13 @@ class ReplayOut(BaseModel):
     ok: bool = Field(description="True for any status below 400.")
 
 
-class ResendOut(ReplayOut):
+class ResendOut(BaseModel):
+    """Acceptance of a durable re-send job. Delivery results appear in the forward history."""
+
+    delivery_id: int
+    event_id: int
     rule: str
-    attempt: int
+    state: Literal["queued"]
 
 
 class RetryPolicyOut(BaseModel):

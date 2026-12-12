@@ -215,27 +215,30 @@ transient failures with exponential backoff:
 - Every attempt is stored with its `attempt` number, in the forwards API and the dashboard.
   All matched rules get their first attempt immediately; a rule that is backing off does
   not delay the others.
-- Retries run inside the HookScope process, so pending retries are lost on restart.
+- Pending retries survive a restart in the [durable delivery queue](docs/durable-delivery.md).
 
 #### Dead letters and re-sending
 
-A forward becomes a *dead letter* when its latest attempt failed and nothing will retry it:
-the retries are used up, the target answered with a permanent error (a non-retryable `4xx`),
-or the rule is no longer in the rules file. A forward that is still backing off is not
-listed. The dashboard shows them in a **Dead letters** section at the top, and the API lists
-them too:
+A queued forward becomes a *dead letter* when it runs out of attempts or fails
+permanently. Pending and leased deliveries stay off the list. For older forwards
+without queue records, HookScope uses the attempt history. The dashboard and
+API both show the dead-letter list:
 
 ```bash
 curl http://localhost:8000/api/dead-letters
 curl -X POST http://localhost:8000/api/events/1/forwards/ci/resend
 ```
 
-Re-send forwards the stored event once more through the same rule (same transform or Slack
-format, current target URL) and records it as the next attempt. If it succeeds the entry
-leaves the list; if not, it stays with the new result. Re-send answers `200` with the
-target's outcome (`ok`, `status_code`, ...), `502` when the target can't be reached, and
-`404` for an unknown event or rule, or one the rule never forwarded. Entries whose rule has
-been removed are listed but can't be re-sent.
+Re-send saves a job for one additional attempt using the rule as configured when
+you request it. The API answers `202 Accepted` with `delivery_id`, `event_id`,
+`rule` and `state: "queued"`. Check `GET /api/events/1/forwards` for the actual
+result. While the job waits or runs, it leaves the dead-letter list. A failed
+re-send appears there again with its new result.
+
+The API answers `409` if the rule is disabled or the same event and rule already
+have a delivery in progress. It answers `404` when the event, rule or original
+forward is missing. An entry with a removed rule remains visible but cannot be
+re-sent.
 
 #### Sending events to Slack
 
@@ -378,8 +381,8 @@ Validation errors (422) add `details`, one entry per invalid field (`{"field": "
 | `internal_error` | 500 | A bug; the `request_id` finds it in the logs |
 
 Two things are not errors in this sense: a webhook delivery that fails its signature check still answers
-with its usual receipt (`401` with `verification: "invalid"`, and the event is stored), and a replay or
-resend to an unreachable target answers `502` with the delivery result, whose `error` field is the text
+with its usual receipt (`401` with `verification: "invalid"`, and the event is stored), and a replay to
+an unreachable target answers `502` with the delivery result, whose `error` field is the text
 of what went wrong at the target.
 
 ### Docker
