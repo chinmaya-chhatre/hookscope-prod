@@ -1,3 +1,6 @@
+import sqlite3
+from contextlib import closing
+
 import httpx
 from fastapi.testclient import TestClient
 
@@ -53,7 +56,7 @@ def test_exhausted_and_permanent_failures_are_listed(tmp_path):
 
 def test_resend_success_removes_the_dead_letter(tmp_path):
     rule = ForwardRule("a", "http://a.test/")
-    client, _ = _client(tmp_path, {"a": [503, 200]}, [rule])
+    client, store = _client(tmp_path, {"a": [503, 200]}, [rule])
     event_id = client.post("/hooks/generic", content=b"{}").json()["id"]
     assert len(client.get("/api/dead-letters").json()) == 1
 
@@ -63,6 +66,8 @@ def test_resend_success_removes_the_dead_letter(tmp_path):
     assert resp.json()["ok"] is True
     assert resp.json()["attempt"] == 2
     assert client.get("/api/dead-letters").json() == []
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("SELECT state, attempt FROM deliveries").fetchone() == ("completed", 2)
     stored = client.get(f"/api/events/{event_id}/forwards").json()
     attempts = [(f["attempt"], f["status_code"]) for f in stored]
     assert attempts == [(1, 503), (2, 200)]
@@ -133,3 +138,48 @@ def test_dashboard_hides_section_without_dead_letters(tmp_path):
     client.post("/hooks/generic", content=b"{}")
 
     assert "Dead letters" not in client.get("/").text
+
+
+def test_queue_dead_letter_survives_rule_retry_edit_and_restart(tmp_path):
+    client, store = _client(tmp_path, {"a": [503]}, [ForwardRule("a", "http://a.test/")])
+    event_id = client.post("/hooks/generic", content=b"{}").json()["id"]
+
+    changed = ForwardRule("a", "http://a.test/", retry=RetryPolicy(attempts=5))
+    reopened = EventStore(store.path)
+    client = TestClient(create_app(store=reopened, secrets={}, rules=[changed]))
+
+    dead = client.get("/api/dead-letters").json()
+    assert [(d["event_id"], d["attempt"], d["resendable"]) for d in dead] == [(event_id, 1, True)]
+    assert "Dead letters (1)" in client.get("/").text
+
+    client = TestClient(create_app(store=reopened, secrets={}, rules=[]))
+    assert client.get("/api/dead-letters").json()[0]["resendable"] is False
+
+
+def test_pending_leased_and_expired_attempts_stay_out_of_dead_letters(tmp_path):
+    client, store = _client(tmp_path, {}, [])
+    for state in ("pending", "leased", "expired"):
+        event_id = store.add("generic", {}, "{}", "no_secret", "")
+        with closing(sqlite3.connect(store.path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO deliveries (event_id, rule, state, attempt, next_attempt_at) "
+                "VALUES (?, 'removed', ?, 1, 0)",
+                (event_id, state),
+            )
+        store.add_forward(event_id, "removed", "http://a.test/", 503, 1)
+
+    assert client.get("/api/dead-letters").json() == []
+    assert "Dead letters" not in client.get("/").text
+
+
+def test_historical_resends_are_reflected_after_upgrade(tmp_path):
+    client, store = _client(
+        tmp_path, {"a": [503], "b": [200]}, [ForwardRule("a", "http://a.test/"), ForwardRule("b", "http://b.test/")]
+    )
+    event_id = client.post("/hooks/generic", content=b"{}").json()["id"]
+    # Older synchronous resends updated the history alone.
+    store.add_forward(event_id, "a", "http://a.test/", 200, 1, attempt=2)
+    store.add_forward(event_id, "b", "http://b.test/", 503, 1, attempt=2)
+
+    dead = client.get("/api/dead-letters").json()
+    assert [(d["rule"], d["attempt"]) for d in dead] == [("b", 2)]

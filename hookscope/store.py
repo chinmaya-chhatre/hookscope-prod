@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     rule_definition TEXT
 );
 CREATE INDEX IF NOT EXISTS deliveries_event_id ON deliveries(event_id);
+CREATE INDEX IF NOT EXISTS deliveries_event_rule ON deliveries(event_id, rule, id DESC);
 CREATE INDEX IF NOT EXISTS deliveries_pending_due
     ON deliveries(next_attempt_at, id) WHERE state = 'pending';
 
@@ -388,6 +389,7 @@ class EventStore:
         delivery_state: str | None = None,
         delivery_claim: tuple[int, str] | None = None,
         delivery_next_attempt_at: float | None = None,
+        resend_ok: bool | None = None,
     ) -> int | None:
         with self._connect() as conn:
             if delivery_claim is not None:
@@ -423,6 +425,15 @@ class EventStore:
                     "UPDATE deliveries SET attempt = ?, state = ? "
                     "WHERE event_id = ? AND rule = ? AND state = 'pending'",
                     (attempt, delivery_state, event_id, rule),
+                )
+            if resend_ok is not None:
+                # Synchronous resends change terminal outcomes without changing an active lease.
+                conn.execute(
+                    "UPDATE deliveries SET attempt = ?, state = ? "
+                    "WHERE id = (SELECT id FROM deliveries WHERE event_id = ? AND rule = ? "
+                    "ORDER BY id DESC LIMIT 1) "
+                    "AND state IN ('completed', 'dead_letter') AND attempt <= ?",
+                    (attempt, "completed" if resend_ok else "dead_letter", event_id, rule, attempt),
                 )
             return int(cur.lastrowid)
 
@@ -579,6 +590,27 @@ class EventStore:
                 "(SELECT MAX(id) FROM forwards GROUP BY event_id, rule) ORDER BY id DESC"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def dead_letter_candidates(self) -> list[dict]:
+        """Return queue dead letters and legacy attempts that need classification."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.*, d.state AS delivery_state, d.attempt AS delivery_attempt
+                FROM forwards AS f
+                LEFT JOIN deliveries AS d ON d.id = (
+                    SELECT id FROM deliveries WHERE event_id = f.event_id AND rule = f.rule
+                    ORDER BY id DESC LIMIT 1
+                )
+                WHERE f.id IN (SELECT MAX(id) FROM forwards GROUP BY event_id, rule)
+                  AND (
+                    d.id IS NULL OR d.state = 'dead_letter'
+                    OR (d.state = 'completed' AND f.attempt > d.attempt)
+                  )
+                ORDER BY f.id DESC
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def forwards_by_event(self, event_ids: list[int]) -> dict[int, list[dict]]:
         """Forward attempts for several events in one query, keyed by event id."""

@@ -344,10 +344,19 @@ def create_app(
     def dead_letters(limit: int | None = None) -> list[dict]:
         by_name = {rule.name: rule for rule in rules}
         dead = []
-        for forward in store.latest_forwards():
+        for forward in store.dead_letter_candidates():
             rule = by_name.get(forward["rule"])
-            if is_dead_letter(forward, rule):
-                # A rule removed from the rules file can no longer be re-sent.
+            state = forward.pop("delivery_state")
+            attempt = forward.pop("delivery_attempt")
+            if state is None:
+                # Events recorded before the queue existed have only attempt history.
+                failed = is_dead_letter(forward, rule)
+            elif forward["attempt"] > attempt:
+                # Older synchronous resends appended history without updating the terminal job.
+                failed = not _forward_ok(forward)
+            else:
+                failed = state == "dead_letter"
+            if failed:
                 dead.append({**forward, "resendable": rule is not None and rule.enabled})
         return dead[:limit]
 
@@ -737,7 +746,9 @@ def create_app(
         result = forward_event(event, rule, http_client, circuit=circuit, limits=limits)
         attempt = history[-1]["attempt"] + 1
         store.add_forward(
-            event_id, rule.name, rule.target_url, result.status_code, result.elapsed_ms, result.error, attempt
+            event_id, rule.name, rule.target_url, result.status_code, result.elapsed_ms, result.error,
+            attempt,
+            resend_ok=result.ok,
         )
         return JSONResponse(
             {**result.to_dict(), "rule": rule.name, "attempt": attempt},

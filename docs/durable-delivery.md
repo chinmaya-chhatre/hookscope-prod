@@ -94,6 +94,20 @@ awaiting recovery. Completed jobs, dead letters and jobs marked expired are
 excluded. The gauge is zero when no work is outstanding. A sustained increase
 can indicate that deliveries are arriving faster than the worker can finish them.
 
+## Dead letters
+
+The dashboard and `GET /api/dead-letters` show jobs the worker marked as dead
+letters after a permanent failure or after using the attempts in the job's
+stored rule. Changes to a rule's retry settings do not reclassify those
+jobs. Pending retries, leased jobs and expired jobs are excluded. The
+current rule controls whether the dashboard offers Re-send.
+
+The existing synchronous Re-send action records its result in the attempt
+history and updates the terminal queue state together. A successful resend
+clears the dead letter. Older events without queue jobs remain visible
+using their attempt history. For terminal jobs whose earlier synchronous
+resend was recorded only in the history, the latest resend result is shown.
+
 ## Delivery guarantee
 
 The worker design provides at-least-once execution for eligible work within its
