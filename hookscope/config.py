@@ -25,6 +25,7 @@ DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024
 # stop a client that sends thousands of headers (or one enormous one) from filling the database.
 DEFAULT_MAX_HEADERS = 100
 DEFAULT_MAX_HEADER_BYTES = 32 * 1024
+DEFAULT_DELIVERY_MAX_AGE_SECONDS = 24 * 60 * 60
 
 T = TypeVar("T")
 
@@ -123,6 +124,8 @@ class Settings:
     secrets: dict[str, str] = field(default_factory=dict, repr=False)
     admin_password: str | None = field(default=None, repr=False)
 
+    delivery_max_age_seconds: int = DEFAULT_DELIVERY_MAX_AGE_SECONDS
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         """Parse the environment (``os.environ`` by default); raises ``ConfigError`` listing every
@@ -154,6 +157,12 @@ class Settings:
             ),
             db_journal_mode=attempt(lambda: journal_mode_from_env(env), "wal"),
             db_busy_timeout_ms=attempt(lambda: busy_timeout_from_env(env), DEFAULT_BUSY_TIMEOUT_MS),
+            delivery_max_age_seconds=attempt(
+                lambda: positive_int_from_env(
+                    env, "HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS", DEFAULT_DELIVERY_MAX_AGE_SECONDS
+                ),
+                DEFAULT_DELIVERY_MAX_AGE_SECONDS,
+            ),
             secrets=secrets_from_env(env),
             admin_password=auth.password_from_env(env),
         )

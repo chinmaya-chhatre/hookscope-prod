@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from textwrap import dedent
 from threading import Barrier, Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -459,3 +460,107 @@ def test_large_event_drains_in_bounded_delivery_batches(tmp_path, use_lifespan):
 
     assert observed == list(zip([f"/{i}" for i in range(19)], [*range(16, 0, -1), 3, 2, 1], strict=True))
     assert store.queue_depth() == 0
+
+
+def test_maximum_job_age_preserves_attempt_history_and_protects_active_lease(tmp_path):
+    store = EventStore(str(tmp_path / "events.db"))
+    rule = ForwardRule("support", "http://sink.test", retry=RetryPolicy(attempts=3))
+    old = store.add(
+        "github", {}, "{}", "valid", "", select_deliveries=lambda event: [rule.to_dict()]
+    )
+    leased = store.add(
+        "github", {}, "{}", "valid", "", select_deliveries=lambda event: [rule.to_dict()]
+    )
+    now = time.time()
+    retry = store.claim_deliveries("first", now, 30, old)[0]
+    active = store.claim_deliveries("other", now, 30, leased)[0]
+    store.add_forward(
+        old, "support", rule.target_url, 503, 1, delivery_state="pending",
+        delivery_claim=(retry["id"], "first"), delivery_next_attempt_at=now + 3600,
+    )
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("UPDATE deliveries SET enqueued_at = ?", (now - 60,))
+    fresh = store.add(
+        "github", {}, "{}", "valid", "", select_deliveries=lambda event: [rule.to_dict()]
+    )
+
+    assert store.claim_deliveries("worker", time.time(), 30, max_age_seconds=60)[0]["event_id"] == fresh
+    assert [row["status_code"] for row in store.list_forwards(old)] == [503]
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        assert conn.execute(
+            "SELECT state, expiry_reason, attempt, lease_token FROM deliveries ORDER BY id"
+        ).fetchall() == [
+            ("expired", "max_age_exceeded", 1, None),
+            ("leased", None, 0, "other"),
+            ("leased", None, 0, "worker"),
+        ]
+        conn.execute("UPDATE deliveries SET lease_expires_at = ? WHERE id = ?", (now, active["id"]))
+    assert store.claim_deliveries("recovery", time.time(), 30, max_age_seconds=60) == []
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute(
+            "SELECT state, expiry_reason, lease_token, lease_expires_at FROM deliveries WHERE id = ?",
+            (active["id"],),
+        ).fetchone() == ("expired", "max_age_exceeded", None, None)
+
+
+def test_legacy_pending_job_keeps_its_retry_schedule_on_migration(tmp_path):
+    store = EventStore(str(tmp_path / "events.db"))
+    event = store.add("github", {}, "{}", "valid", "")
+    retry_at = time.time() + 3600
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("DROP INDEX deliveries_active_age")
+        conn.execute("ALTER TABLE deliveries DROP COLUMN enqueued_at")
+        conn.execute("ALTER TABLE deliveries DROP COLUMN expiry_reason")
+        conn.execute(
+            "INSERT INTO deliveries (event_id, rule, attempt, next_attempt_at) VALUES (?, ?, ?, ?)",
+            (event, "support", 1, retry_at),
+        )
+    started = time.time()
+    migrated_at = None
+    for _ in range(2):
+        EventStore(store.path)
+        with closing(sqlite3.connect(store.path)) as conn:
+            state, attempt, due, enqueued_at, reason = conn.execute(
+                "SELECT state, attempt, next_attempt_at, enqueued_at, expiry_reason FROM deliveries"
+            ).fetchone()
+        assert (state, attempt, due, reason) == ("pending", 1, retry_at, None)
+        assert started <= enqueued_at <= time.time()
+        if migrated_at is None:
+            migrated_at = enqueued_at
+        else:
+            assert enqueued_at == migrated_at
+
+
+def test_inline_retry_expires_without_an_extra_http_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS", "1")
+    store = EventStore(str(tmp_path / "events.db"))
+    rule = ForwardRule(
+        "support", "http://sink.test", retry=RetryPolicy(attempts=2, backoff_seconds=2)
+    )
+    elapsed = 0.0
+    requests = []
+
+    def target(request):
+        requests.append(request.url)
+        return httpx.Response(503)
+
+    def sleep(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    real_time = time.time
+    monkeypatch.setattr(
+        hookscope_main, "time", SimpleNamespace(time=lambda: real_time() + elapsed, monotonic=time.monotonic)
+    )
+    with httpx.Client(transport=httpx.MockTransport(target)) as outgoing:
+        app = create_app(
+            store=store, secrets={}, rules=[rule], http_client=outgoing,
+            sleep=sleep, clock=lambda: elapsed,
+        )
+        response = TestClient(app).post("/hooks/github", json={"action": "opened"})
+    assert response.status_code == 202
+    assert len(requests) == 1
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("SELECT state, expiry_reason, attempt FROM deliveries").fetchone() == (
+            "expired", "max_age_exceeded", 1,
+        )

@@ -73,8 +73,9 @@ result with attempts remaining, one transaction appends the attempt, sets
 the job back to pending, saves the next attempt time and clears the lease. Other due jobs can proceed
 while the retry waits. The next claim continues at the next attempt
 number. On startup the worker immediately polls for due pending jobs and expired
-leases. It leaves future retries and unexpired leases alone, including leases
-held by another running process. If the previous process exited abruptly,
+leases. It leaves unexpired leases alone, including leases held by another running
+process. Future retries remain queued until due or until the job reaches its
+maximum age. If the previous process exited abruptly,
 the job becomes eligible when its lease expires. A restarted worker resumes
 with the stored rule and attempt count. Attempts under an expired or replaced
 lease cannot update job state or append attempt history. ASGI hosts that
@@ -93,6 +94,31 @@ including retries scheduled for the future and jobs with expired leases
 awaiting recovery. Completed jobs, dead letters and jobs marked expired are
 excluded. The gauge is zero when no work is outstanding. A sustained increase
 can indicate that deliveries are arriving faster than the worker can finish them.
+
+## Job expiry
+
+`HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS` sets the maximum job age in seconds
+(default `86400`, or 24 hours). Age starts at enqueue time, including for a
+manual re-send. Scheduling a retry does not reset it. When a job reaches the
+limit, the worker expires pending jobs, including deferred retries, and jobs
+whose leases have lapsed. Before starting each request, the worker also
+checks the age of its own claimed job. An attempt already in progress may
+finish and record its outcome. Upgrading an existing database starts the
+age clock for outstanding jobs whose original enqueue time was not stored.
+
+Expired jobs leave the active queue while retaining their event and any
+recorded attempts. Inspect expiry reasons with a read-only SQLite query:
+
+```sql
+SELECT id, event_id, rule, attempt, expiry_reason
+FROM deliveries
+WHERE state = 'expired'
+ORDER BY id DESC;
+```
+
+`max_age_exceeded` records the age limit. `invalid_rule_snapshot` records an
+unusable job configuration. Jobs already expired before the upgrade may
+have no recorded reason.
 
 ## Dead letters
 

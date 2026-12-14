@@ -557,6 +557,7 @@ def deliver(
     limits: ForwardLimits | None = None,
     first_attempt: Callable[[ForwardRule], int] | None = None,
     can_attempt: Callable[[], bool] | None = None,
+    skip_attempt: Callable[[ForwardRule], bool] | None = None,
 ) -> None:
     """Forward an event to every rule, interleaving retries.
 
@@ -579,6 +580,8 @@ def deliver(
             sleep(wait)
         if can_attempt is not None and not can_attempt():
             return
+        if skip_attempt is not None and skip_attempt(rule):
+            continue
         attempt, result, delay = next(attempts)
         record(rule, attempt, result)
         if delay is not None:

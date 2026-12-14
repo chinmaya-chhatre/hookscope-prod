@@ -198,7 +198,10 @@ def create_app(
     def run_claimed_deliveries(event_id: int | None = None, *, stop: Event | None = None) -> bool:
         token = uuid4().hex
         inline = event_id is not None
-        jobs = store.claim_deliveries(token, time.time(), DELIVERY_LEASE_SECONDS, event_id)
+        max_age_seconds = settings.delivery_max_age_seconds
+        jobs = store.claim_deliveries(
+            token, time.time(), DELIVERY_LEASE_SECONDS, event_id, max_age_seconds=max_age_seconds
+        )
         if not jobs:
             return False
         event_id = jobs[0]["event_id"]
@@ -216,7 +219,7 @@ def create_app(
                 if not rule.enabled or job["attempt"] >= rule.retry.attempts:
                     raise ValueError("delivery has no attempts remaining")
             except (TypeError, ValueError, KeyError):
-                store.expire_delivery(job["id"], token)
+                store.expire_delivery(job["id"], token, "invalid_rule_snapshot")
                 log.warning("delivery has no usable rule snapshot", extra={"delivery_id": job["id"]})
                 continue
             rule_list.append(rule)
@@ -224,6 +227,13 @@ def create_app(
 
         def renew() -> bool:
             return store.renew_deliveries(token, DELIVERY_LEASE_SECONDS)
+
+        def expired(rule: ForwardRule) -> bool:
+            job = claims[id(rule)]
+            if time.time() - job["enqueued_at"] < max_age_seconds:
+                return False
+            store.expire_delivery(job["id"], token, "max_age_exceeded")
+            return True
 
         def wait_for_retry(delay: float) -> None:
             if store.renew_deliveries(token, DELIVERY_LEASE_SECONDS + math.ceil(delay)):
@@ -276,6 +286,7 @@ def create_app(
                 limits=limits,
                 first_attempt=lambda rule: claims[id(rule)]["attempt"] + 1,
                 can_attempt=renew,
+                skip_attempt=expired,
             )
         else:
             for rule in rule_list:
@@ -284,6 +295,8 @@ def create_app(
                 if stop is not None and stop.is_set():
                     store.release_deliveries(token)
                     break
+                if expired(rule):
+                    continue
                 attempt, result, delay = next(
                     forward_attempts(
                         event,

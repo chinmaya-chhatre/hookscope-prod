@@ -120,3 +120,10 @@ def test_importing_the_app_module_reports_every_problem():
     assert result.returncode != 0
     assert "invalid configuration" in result.stderr
     assert "HOOKSCOPE_MAX_BODY_BYTES" in result.stderr and "HOOKSCOPE_RETENTION_DAYS" in result.stderr
+
+
+def test_delivery_max_age_is_a_positive_number_of_seconds():
+    assert Settings.from_env({}).delivery_max_age_seconds == 86400
+    assert Settings.from_env({"HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS": "90"}).delivery_max_age_seconds == 90
+    with pytest.raises(ConfigError, match="HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS must be a positive integer"):
+        Settings.from_env({"HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS": "0"})

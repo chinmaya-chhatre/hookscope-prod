@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -53,7 +54,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
     state           TEXT NOT NULL DEFAULT 'pending'
                     CHECK (state IN ('pending', 'leased', 'completed', 'dead_letter', 'expired')),
     next_attempt_at INTEGER NOT NULL,
-    rule_definition TEXT
+    rule_definition TEXT,
+    enqueued_at     REAL NOT NULL DEFAULT 0,
+    expiry_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS deliveries_event_id ON deliveries(event_id);
 CREATE INDEX IF NOT EXISTS deliveries_event_rule ON deliveries(event_id, rule, id DESC);
@@ -296,11 +299,12 @@ class EventStore:
                 row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
                 if row["duplicate_of"] is None:
                     definitions = select_deliveries(_to_dict(row))
-                    due = int(datetime.now(UTC).timestamp())
+                    now = time.time()
                     conn.executemany(
-                        "INSERT INTO deliveries (event_id, rule, next_attempt_at, rule_definition) "
-                        "VALUES (?, ?, ?, ?)",
-                        [(event_id, rule["name"], due, json.dumps(rule)) for rule in definitions],
+                        "INSERT INTO deliveries (event_id, rule, next_attempt_at, rule_definition, "
+                        "enqueued_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        [(event_id, rule["name"], int(now), json.dumps(rule), now) for rule in definitions],
                     )
             return event_id
 
@@ -403,9 +407,10 @@ class EventStore:
             # The worker uses absolute attempt numbers. Allow one more without resetting history.
             snapshot = {**definition, "retry": {**definition["retry"], "attempts": attempt + 1}}
             row = conn.execute(
-                "INSERT INTO deliveries (event_id, rule, attempt, next_attempt_at, rule_definition) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (event_id, rule, attempt, now, json.dumps(snapshot)),
+                "INSERT INTO deliveries (event_id, rule, attempt, next_attempt_at, rule_definition, "
+                "enqueued_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (event_id, rule, attempt, now, json.dumps(snapshot), now),
             )
             return int(row.lastrowid)
 
@@ -461,12 +466,30 @@ class EventStore:
             return int(cur.lastrowid)
 
     def claim_deliveries(
-        self, token: str, now: float, lease_seconds: int, event_id: int | None = None
+        self,
+        token: str,
+        now: float,
+        lease_seconds: int,
+        event_id: int | None = None,
+        *,
+        max_age_seconds: int | None = None,
     ) -> list[sqlite3.Row]:
-        """Lease a bounded batch of due jobs for one event in delivery order."""
+        """Expire old available jobs, then lease a bounded batch for one event."""
         due = "((state = 'pending' AND next_attempt_at <= ?) OR (state = 'leased' AND lease_expires_at <= ?))"
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if max_age_seconds is not None:
+                where = "" if event_id is None else " AND event_id = ?"
+                # Bound the subtraction to representable Unix timestamps even for a large setting.
+                cutoff = now - min(now, max_age_seconds)
+                args = (cutoff, now) if event_id is None else (cutoff, now, event_id)
+                conn.execute(
+                    "UPDATE deliveries SET state = 'expired', expiry_reason = 'max_age_exceeded', "
+                    "lease_token = NULL, lease_expires_at = NULL "
+                    "WHERE enqueued_at <= ? AND state IN ('pending', 'leased') "
+                    "AND (state = 'pending' OR lease_expires_at <= ?)" + where,
+                    args,
+                )
             if event_id is None:
                 row = conn.execute(
                     f"SELECT event_id FROM deliveries WHERE {due} ORDER BY next_attempt_at, id LIMIT 1",
@@ -476,7 +499,7 @@ class EventStore:
                     return []
                 event_id = row["event_id"]
             rows = conn.execute(
-                f"SELECT id, event_id, attempt, rule_definition FROM deliveries "
+                f"SELECT id, event_id, attempt, rule_definition, enqueued_at FROM deliveries "
                 f"WHERE event_id = ? AND {due} ORDER BY id LIMIT ?",
                 (event_id, now, now, DELIVERY_BATCH_SIZE),
             ).fetchall()
@@ -506,13 +529,16 @@ class EventStore:
                 (token,),
             )
 
-    def expire_delivery(self, delivery_id: int, token: str) -> None:
+    def expire_delivery(
+        self, delivery_id: int, token: str, reason: Literal["invalid_rule_snapshot", "max_age_exceeded"]
+    ) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE deliveries SET state = 'expired', lease_token = NULL, lease_expires_at = NULL "
+                "UPDATE deliveries SET state = 'expired', expiry_reason = ?, "
+                "lease_token = NULL, lease_expires_at = NULL "
                 "WHERE id = ? AND state = 'leased' AND lease_token = ? "
                 f"AND lease_expires_at > {SQLITE_UNIX_TIME}",
-                (delivery_id, token),
+                (reason, delivery_id, token),
             )
 
     def purge(
@@ -665,6 +691,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE deliveries ADD COLUMN lease_token TEXT")
     if "lease_expires_at" not in delivery_columns:
         conn.execute("ALTER TABLE deliveries ADD COLUMN lease_expires_at INTEGER")
+    if "enqueued_at" not in delivery_columns:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN enqueued_at REAL NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE deliveries SET enqueued_at = ? WHERE state IN ('pending', 'leased')",
+            (time.time(),),
+        )
+    if "expiry_reason" not in delivery_columns:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN expiry_reason TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS deliveries_active_age "
+                 "ON deliveries(enqueued_at) WHERE state IN ('pending', 'leased')")
     conn.execute("CREATE INDEX IF NOT EXISTS deliveries_lease_due "
                  "ON deliveries(lease_expires_at) WHERE state = 'leased'")
     conn.execute("CREATE INDEX IF NOT EXISTS deliveries_lease_token "
