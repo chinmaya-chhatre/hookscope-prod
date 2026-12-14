@@ -172,3 +172,39 @@ needs monitoring. Exercise the recovery path by interrupting a worker after
 claiming a job and before recording success. Verify that a committed job
 becomes claimable again, a stale claim cannot change its state, and retries
 reuse the event ID.
+
+## Durable delivery soak test
+
+From a checkout with the development requirements installed, run:
+
+```sh
+python -m scripts.soak_delivery --events 2000 --rate 250
+```
+
+The harness seeds one quarter of the jobs into temporary SQLite storage while
+the worker is offline. It opens that database in a new app instance, starts
+the lifespan worker, and submits the rest as signed GitHub requests. The
+in-process destination returns HTTP 503 on the first attempt for every tenth
+event. The harness checks each job and its ordered attempt history, confirms
+one successful destination request per event and requires the queue to drain.
+A mismatch or a drain timeout exits with an error.
+
+The reported inlet rate is a pacing target. Each request waits for its response
+before the next one starts. The p95 measures ingress response latency for the
+signed requests, and elapsed time includes worker startup, ingress and drain.
+Both transports run in process with one worker and a synthetic destination.
+Use these results to check queue behavior; they do not measure production
+capacity or simulate a process crash. CI runs the same harness with 40 events.
+
+A local Python 3.12 run on December 14, 2026 produced these results:
+
+| Measure | Result |
+|---|---:|
+| Jobs recovered from SQLite | 500 |
+| Signed webhook requests accepted | 1,500 |
+| Completed deliveries | 2,000 of 2,000 |
+| Jobs retried after HTTP 503 | 200 |
+| Persisted forward attempts | 2,200 |
+| Final queue depth | 0 |
+| Ingress p95 | 57.09 ms |
+| Elapsed time | 45.12 s |

@@ -35,6 +35,8 @@ jobs:
           cd /tmp
           /tmp/hookscope-wheel/bin/hookscope --version
           /tmp/hookscope-wheel/bin/python -c "from importlib.resources import files; assert files('hookscope').joinpath('templates/index.html').is_file()"
+      - name: Verify durable delivery soak harness
+        run: python -m scripts.soak_delivery --events 40 --rate 100
       - run: pytest -q
         env:
           PYTEST_ADDOPTS: --junitxml=test-results.xml
