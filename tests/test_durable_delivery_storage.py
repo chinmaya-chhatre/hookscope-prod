@@ -26,6 +26,7 @@ def test_existing_store_creates_delivery_table_without_backfilling(tmp_path):
     event = store.add("github", {}, "{}", "valid", "")
     # Remove just the new table to represent the database layout before the upgrade.
     with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DROP TABLE schema_version")
         conn.execute("DROP TABLE deliveries")
         conn.execute(
             "INSERT INTO forwards (event_id, rule, target_url, forwarded_at, elapsed_ms)"
@@ -508,6 +509,7 @@ def test_legacy_pending_job_keeps_its_retry_schedule_on_migration(tmp_path):
     event = store.add("github", {}, "{}", "valid", "")
     retry_at = time.time() + 3600
     with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("DROP TABLE schema_version")
         conn.execute("DROP INDEX deliveries_active_age")
         conn.execute("ALTER TABLE deliveries DROP COLUMN enqueued_at")
         conn.execute("ALTER TABLE deliveries DROP COLUMN expiry_reason")

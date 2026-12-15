@@ -102,6 +102,7 @@ def test_migration_preserves_prior_captures_as_deduplication_evidence(tmp_path):
     store = EventStore(path)
     original = store.add("github", {}, "{}", "valid", "", delivery_id="historical")
     with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE schema_version")
         conn.execute("DROP INDEX events_delivery_lookup")
         conn.execute("ALTER TABLE events DROP COLUMN duplicate_of")
 
