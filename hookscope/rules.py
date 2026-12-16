@@ -69,6 +69,7 @@ from .replay import (
     validate_target,
 )
 from .slack import slack_message
+from .storage import RuleDefinition
 from .store import body_bytes
 from .transform import InvalidTransformError, apply_transform, validate_mapping
 
@@ -110,7 +111,7 @@ class RetryPolicy:
             wait = max(wait, retry_after)
         return min(wait, self.max_backoff_seconds)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, int | float]:
         return {
             "attempts": self.attempts,
             "backoff_seconds": self.backoff_seconds,
@@ -181,7 +182,7 @@ class ForwardRule:
             return False
         return matches_where(event["body"], self.where)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> RuleDefinition:
         return {
             "name": self.name,
             "target_url": self.target_url,
@@ -401,7 +402,7 @@ def parse_retry(raw: object, name: str) -> RetryPolicy:
     return RetryPolicy(attempts, values["backoff_seconds"], values["max_backoff_seconds"])
 
 
-def load_rules(path: str | None, stored: Iterable[dict] = ()) -> list[ForwardRule]:
+def load_rules(path: str | None, stored: Iterable[RuleDefinition] = ()) -> list[ForwardRule]:
     """Load rules from a JSON file; no path means no rules."""
     if not path:
         return parse_rules(list(stored))

@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from .store import EventStore
+from .storage import Storage
 
 DEFAULT_INTERVAL_SECONDS = 300.0
 
@@ -65,7 +65,7 @@ class RetentionPolicy:
 class Purger:
     """Applies a policy to a store, throttled by a monotonic clock."""
 
-    def __init__(self, store: EventStore, policy: RetentionPolicy, clock: Callable[[], float]) -> None:
+    def __init__(self, store: Storage, policy: RetentionPolicy, clock: Callable[[], float]) -> None:
         self.store = store
         self.policy = policy
         self.clock = clock

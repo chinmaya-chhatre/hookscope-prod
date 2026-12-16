@@ -7,12 +7,26 @@ import binascii
 import json
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, cast
 
 from .migrations import migrate
+from .storage import (
+    DeadLetterRecord,
+    DeliveryExpiryReason,
+    DeliveryJob,
+    DeliverySelector,
+    EventRecord,
+    ForwardRecord,
+    ResendResult,
+    RuleChange,
+    RuleDefinition,
+)
+
+if TYPE_CHECKING:
+    from .rules import ForwardRule
 
 JOURNAL_MODES = ("wal", "delete")
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -65,7 +79,7 @@ class EventStore:
             conn.close()
 
     def save_rule(
-        self, definition: dict, *, overwrite: bool = True, actor: str = "programmatic"
+        self, definition: RuleDefinition, *, overwrite: bool = True, actor: str = "programmatic"
     ) -> bool:
         """Validate and persist a named rule; file-rule precedence is applied by the loader."""
         rule = _validated_rule(definition)
@@ -84,7 +98,7 @@ class EventStore:
                 _record_rule_change(conn, rule.name, actor, before, rule.to_dict())
             return cursor.rowcount == 1
 
-    def import_rules(self, definitions: list[dict], *, actor: str = "programmatic") -> bool:
+    def import_rules(self, definitions: list[RuleDefinition], *, actor: str = "programmatic") -> bool:
         """Create a whole batch with history, or leave the database unchanged on conflict."""
         from .rules import InvalidRuleError, parse_rules
 
@@ -106,7 +120,7 @@ class EventStore:
                 _record_rule_change(conn, rule.name, actor, None, rule.to_dict())
         return True
 
-    def replace_rule(self, definition: dict, *, actor: str = "programmatic") -> bool:
+    def replace_rule(self, definition: RuleDefinition, *, actor: str = "programmatic") -> bool:
         """Replace an existing named definition atomically; never insert a missing rule."""
         rule = _validated_rule(definition)
         with self._connect() as conn:
@@ -136,13 +150,14 @@ class EventStore:
 
     def rule_history(
         self, name: str | None = None, limit: int = 50, before_id: int | None = None
-    ) -> list[dict]:
+    ) -> list[RuleChange]:
         """Newest committed changes first, including deleted and recreated names."""
         if type(limit) is not int or not 1 <= limit <= 501:
             raise ValueError("history limit must be from 1 to 501")
         if before_id is not None and (type(before_id) is not int or not 0 <= before_id < 2**63):
             raise ValueError("invalid history cursor")
-        conditions, params = [], []
+        conditions: list[str] = []
+        params: list[str | int] = []
         if name is not None:
             conditions.append("name = ?")
             params.append(name)
@@ -160,17 +175,17 @@ class EventStore:
                 "name": row["name"],
                 "changed_at": row["changed_at"],
                 "actor": row["actor"],
-                "before": json.loads(row["before_definition"]) if row["before_definition"] else None,
-                "after": json.loads(row["after_definition"]) if row["after_definition"] else None,
+                "before": _load_rule(row["before_definition"]) if row["before_definition"] else None,
+                "after": _load_rule(row["after_definition"]) if row["after_definition"] else None,
             }
             for row in rows
         ]
 
-    def stored_rules(self) -> list[dict]:
+    def stored_rules(self) -> list[RuleDefinition]:
         """Stored definitions in deterministic name order; invalid data fails on load."""
         with self._connect() as conn:
             rows = conn.execute("SELECT definition FROM rules ORDER BY name").fetchall()
-        return [json.loads(row["definition"]) for row in rows]
+        return [_load_rule(row["definition"]) for row in rows]
 
     def add(
         self,
@@ -184,7 +199,7 @@ class EventStore:
         diagnosis: dict[str, str] | None = None,
         delivery_id: str | None = None,
         *,
-        select_deliveries: Callable[[dict], list[dict]] | None = None,
+        select_deliveries: DeliverySelector | None = None,
     ) -> int:
         """Store an event. Pass ``raw_body`` (the bytes as received) so that bodies which
         are not valid UTF-8 can later be replayed and forwarded byte for byte.
@@ -225,7 +240,7 @@ class EventStore:
                     verification,
                 ),
             )
-            event_id = int(cur.lastrowid)
+            event_id = cast(int, cur.lastrowid)
             if select_deliveries is not None and verification in ("valid", "no_secret"):
                 row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
                 if row["duplicate_of"] is None:
@@ -254,7 +269,7 @@ class EventStore:
         finally:
             conn.close()
 
-    def get(self, event_id: int) -> dict | None:
+    def get(self, event_id: int) -> EventRecord | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
         return _to_dict(row) if row else None
@@ -270,7 +285,7 @@ class EventStore:
         before_id: int | None = None,
         *,
         duplicates_only: bool = False,
-    ) -> list[dict]:
+    ) -> list[EventRecord]:
         """Newest events first, optionally filtered.
 
         ``before_id`` keeps only events with a smaller id, so passing the id of the last event
@@ -281,7 +296,7 @@ class EventStore:
         ``until`` includes that whole day. Raises ``ValueError`` for a malformed bound.
         """
         conditions: list[str] = []
-        params: list = []
+        params: list[str | int] = []
         if before_id is not None:
             conditions.append("id < ?")
             params.append(before_id)
@@ -313,8 +328,8 @@ class EventStore:
         return [_to_dict(r) for r in rows]
 
     def enqueue_resend(
-        self, event_id: int, definition: dict, now: float
-    ) -> int | Literal["event_not_found", "forward_not_found", "delivery_in_progress"]:
+        self, event_id: int, definition: RuleDefinition, now: float
+    ) -> ResendResult:
         """Queue exactly one additional attempt, serialized against claims and other resends."""
         rule = definition["name"]
         with self._connect() as conn:
@@ -336,14 +351,15 @@ class EventStore:
                 return "forward_not_found"
             attempt = previous["attempt"]
             # The worker uses absolute attempt numbers. Allow one more without resetting history.
-            snapshot = {**definition, "retry": {**definition["retry"], "attempts": attempt + 1}}
+            retry = cast(RuleDefinition, definition["retry"])
+            snapshot = {**definition, "retry": {**retry, "attempts": attempt + 1}}
             row = conn.execute(
                 "INSERT INTO deliveries (event_id, rule, attempt, next_attempt_at, rule_definition, "
                 "enqueued_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (event_id, rule, attempt, now, json.dumps(snapshot), now),
             )
-            return int(row.lastrowid)
+            return cast(int, row.lastrowid)
 
     def add_forward(
         self,
@@ -394,7 +410,7 @@ class EventStore:
                     "WHERE event_id = ? AND rule = ? AND state = 'pending'",
                     (attempt, delivery_state, event_id, rule),
                 )
-            return int(cur.lastrowid)
+            return cast(int, cur.lastrowid)
 
     def claim_deliveries(
         self,
@@ -404,7 +420,7 @@ class EventStore:
         event_id: int | None = None,
         *,
         max_age_seconds: int | None = None,
-    ) -> list[sqlite3.Row]:
+    ) -> list[DeliveryJob]:
         """Expire old available jobs, then lease a bounded batch for one event."""
         due = "((state = 'pending' AND next_attempt_at <= ?) OR (state = 'leased' AND lease_expires_at <= ?))"
         with self._connect() as conn:
@@ -439,7 +455,7 @@ class EventStore:
                 "WHERE id = ?",
                 [(token, now + lease_seconds, row["id"]) for row in rows],
             )
-        return rows
+        return [cast(DeliveryJob, dict(row)) for row in rows]
 
     def renew_deliveries(self, token: str, lease_seconds: int) -> bool:
         with self._connect() as conn:
@@ -461,7 +477,7 @@ class EventStore:
             )
 
     def expire_delivery(
-        self, delivery_id: int, token: str, reason: Literal["invalid_rule_snapshot", "max_age_exceeded"]
+        self, delivery_id: int, token: str, reason: DeliveryExpiryReason
     ) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -487,7 +503,7 @@ class EventStore:
         Automatic retention protects events with pending or leased delivery jobs.
         """
         conditions: list[str] = []
-        params: list = []
+        params: list[str | int] = []
         if older_than:
             conditions.append("received_at < ?")
             params.append(time_bound(older_than))
@@ -512,14 +528,15 @@ class EventStore:
 
     def count(self) -> int:
         with self._connect() as conn:
-            return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            return cast(int, conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
 
     def queue_depth(self) -> int:
         """Count outstanding jobs, including delayed retries and leased jobs."""
         with self._connect() as conn:
-            return conn.execute(
+            row = conn.execute(
                 "SELECT COUNT(*) FROM deliveries WHERE state IN ('pending', 'leased')"
-            ).fetchone()[0]
+            ).fetchone()
+            return cast(int, row[0])
 
     def delivery_counts(self) -> list[tuple[str, str, int]]:
         """Stored deliveries per (source, verification)."""
@@ -555,23 +572,23 @@ class EventStore:
             ).fetchall()
         return [(row[0], row[1], row[2]) for row in rows]
 
-    def list_forwards(self, event_id: int) -> list[dict]:
+    def list_forwards(self, event_id: int) -> list[ForwardRecord]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM forwards WHERE event_id = ? ORDER BY id", (event_id,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [cast(ForwardRecord, dict(row)) for row in rows]
 
-    def latest_forwards(self) -> list[dict]:
+    def latest_forwards(self) -> list[ForwardRecord]:
         """The most recent attempt for each (event, rule) pair, newest first."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM forwards WHERE id IN "
                 "(SELECT MAX(id) FROM forwards GROUP BY event_id, rule) ORDER BY id DESC"
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [cast(ForwardRecord, dict(row)) for row in rows]
 
-    def dead_letter_candidates(self) -> list[dict]:
+    def dead_letter_candidates(self) -> list[DeadLetterRecord]:
         """Return queue dead letters and legacy attempts that need classification."""
         with self._connect() as conn:
             rows = conn.execute(
@@ -590,11 +607,11 @@ class EventStore:
                 ORDER BY f.id DESC
                 """
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [cast(DeadLetterRecord, dict(row)) for row in rows]
 
-    def forwards_by_event(self, event_ids: list[int]) -> dict[int, list[dict]]:
+    def forwards_by_event(self, event_ids: list[int]) -> dict[int, list[ForwardRecord]]:
         """Forward attempts for several events in one query, keyed by event id."""
-        grouped: dict[int, list[dict]] = {event_id: [] for event_id in event_ids}
+        grouped: dict[int, list[ForwardRecord]] = {event_id: [] for event_id in event_ids}
         if not event_ids:
             return grouped
         placeholders = ", ".join("?" * len(event_ids))
@@ -603,7 +620,7 @@ class EventStore:
                 f"SELECT * FROM forwards WHERE event_id IN ({placeholders}) ORDER BY id", event_ids
             ).fetchall()
         for row in rows:
-            grouped[row["event_id"]].append(dict(row))
+            grouped[row["event_id"]].append(cast(ForwardRecord, dict(row)))
         return grouped
 
 
@@ -622,15 +639,15 @@ def redact_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k: REDACTED if k.lower() in SENSITIVE_HEADERS else v for k, v in headers.items()}
 
 
-def body_bytes(event: dict) -> bytes:
+def body_bytes(event: Mapping[str, object]) -> bytes:
     """The event body exactly as received (falls back to the UTF-8 text)."""
     encoded = event.get("body_base64")
     if encoded:
         try:
-            return base64.b64decode(encoded, validate=True)
+            return base64.b64decode(cast(str, encoded), validate=True)
         except (binascii.Error, ValueError):
             pass
-    return event["body"].encode()
+    return cast(str, event["body"]).encode()
 
 
 def _now() -> str:
@@ -659,11 +676,15 @@ def time_bound(value: str, end: bool = False) -> str:
     return moment.astimezone(UTC).isoformat(timespec="seconds")
 
 
-def _to_dict(row: sqlite3.Row) -> dict:
+def _to_dict(row: sqlite3.Row) -> EventRecord:
     event = dict(row)
     event["headers"] = json.loads(event["headers"])
     event["diagnosis"] = _load_diagnosis(event.get("diagnosis"))
-    return event
+    return cast(EventRecord, event)
+
+
+def _load_rule(raw: str) -> RuleDefinition:
+    return cast(RuleDefinition, json.loads(raw))
 
 
 def _load_diagnosis(raw: str | None) -> dict[str, str] | None:
@@ -674,14 +695,16 @@ def _load_diagnosis(raw: str | None) -> dict[str, str] | None:
         value = json.loads(raw)
     except ValueError:
         return None
-    return value if isinstance(value, dict) else None
+    return cast(dict[str, str], value) if isinstance(value, dict) else None
 
 
-def _record_rule_change(conn, name: str, actor: str, before, after: dict | None) -> None:
+def _record_rule_change(
+    conn: sqlite3.Connection, name: str, actor: str, before: sqlite3.Row | None, after: RuleDefinition | None
+) -> None:
     """Store the snapshot in the same write transaction as its definition."""
     if actor not in {"programmatic", "anonymous", "admin_basic", "admin_bearer"}:
         raise ValueError("unknown rule-change actor")
-    previous = json.loads(before["definition"]) if before else None
+    previous = _load_rule(before["definition"]) if before else None
     if previous == after:
         return
     conn.execute(
@@ -692,11 +715,12 @@ def _record_rule_change(conn, name: str, actor: str, before, after: dict | None)
     )
 
 
-def _validated_rule(definition: dict):
+def _validated_rule(definition: RuleDefinition) -> ForwardRule:
     from .rules import InvalidRuleError, parse_rules
 
-    if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
+    name = definition.get("name") if isinstance(definition, dict) else None
+    if not isinstance(name, str):
         raise InvalidRuleError("stored rules require an explicit name")
-    if not definition["name"].strip():
+    if not name.strip():
         raise InvalidRuleError("stored rules require a nonempty name")
     return parse_rules([definition])[0]

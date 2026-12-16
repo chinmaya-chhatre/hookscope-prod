@@ -74,6 +74,7 @@ from .schemas import (
     TransformPreviewRequest,
     error_responses,
 )
+from .storage import EventRecord, RuleDefinition, Storage
 from .store import EventStore
 from .transform import InvalidTransformError, apply_transform, validate_mapping
 
@@ -153,7 +154,7 @@ async def read_body_limited(request: Request, limit: int) -> bytes:
 
 
 def create_app(
-    store: EventStore | None = None,
+    store: Storage | None = None,
     secrets: dict[str, str] | None = None,
     http_client: httpx.Client | None = None,
     rules: list[ForwardRule] | None = None,
@@ -169,16 +170,17 @@ def create_app(
     settings = Settings.from_env()
     logs.configure(settings.log_format, settings.log_level)
     if store is None:
-        store = EventStore(
+        sqlite_store = EventStore(
             settings.db_path,
             journal_mode=settings.db_journal_mode,
             busy_timeout_ms=settings.db_busy_timeout_ms,
         )
-        if store.journal_mode != settings.db_journal_mode:  # e.g. WAL on a network filesystem
+        if sqlite_store.journal_mode != settings.db_journal_mode:  # e.g. WAL on a network filesystem
             log.warning(
                 "journal mode not applied",
-                extra={"wanted": settings.db_journal_mode, "actual": store.journal_mode},
+                extra={"wanted": settings.db_journal_mode, "actual": sqlite_store.journal_mode},
             )
+        store = sqlite_store
     secrets = settings.secrets if secrets is None else secrets
     http_client = http_client or httpx.Client(timeout=REPLAY_TIMEOUT_SECONDS)
     explicit_rules = rules is not None
@@ -213,7 +215,10 @@ def create_app(
         claims = {}
         for job in jobs:
             try:
-                definition = json.loads(job["rule_definition"])
+                snapshot = job["rule_definition"]
+                if snapshot is None:
+                    raise ValueError("delivery has no rule snapshot")
+                definition = json.loads(snapshot)
                 definition["retry"] = RetryPolicy(**definition["retry"])
                 rule = ForwardRule(**definition)
                 if not rule.enabled or job["attempt"] >= rule.retry.attempts:
@@ -485,7 +490,7 @@ def create_app(
         to_forward: list[ForwardRule] = []
         rule_snapshot = rules
 
-        def select_deliveries(event: dict) -> list[dict]:
+        def select_deliveries(event: EventRecord) -> list[RuleDefinition]:
             to_forward.extend(matching_rules(event, rule_snapshot))
             return [rule.to_dict() for rule in to_forward]
 

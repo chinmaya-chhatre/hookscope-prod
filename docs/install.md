@@ -13,3 +13,8 @@ events, forwarding history, rules and delivery queue. Each startup applies
 pending upgrades in a single transaction. If an upgrade fails, the schema,
 data and recorded versions roll back together. An older HookScope release
 with version checking stops at startup when it encounters a newer schema.
+
+When embedding HookScope, `create_app(store=...)` accepts a backend that
+implements `hookscope.storage.Storage`. The bundled backend is SQLite
+(`hookscope.store.EventStore`). The interface describes the records used by
+capture, retention and delivery, including claimed jobs as plain dictionaries.
