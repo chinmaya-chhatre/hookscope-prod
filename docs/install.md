@@ -18,3 +18,12 @@ When embedding HookScope, `create_app(store=...)` accepts a backend that
 implements `hookscope.storage.Storage`. The bundled backend is SQLite
 (`hookscope.store.EventStore`). The interface describes the records used by
 capture, retention and delivery, including claimed jobs as plain dictionaries.
+
+### Test a storage backend
+
+Run `python -m pytest tests/test_storage_contract.py` from a source checkout
+with pytest installed. The suite exercises the public `Storage` methods for
+capture, rule history, delivery leases, forwarding and retention. To run
+the same cases against another backend, add a named factory to the
+parametrized `storage` fixture. Provide isolated, empty storage for each
+case and register cleanup for any resources the factory opens.
