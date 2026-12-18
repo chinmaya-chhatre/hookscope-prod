@@ -55,3 +55,30 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: docker build -t hookscope .
+
+  postgres-schema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: hookscope
+          POSTGRES_USER: hookscope
+          POSTGRES_PASSWORD: hookscope-test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U hookscope -d hookscope"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install '.[postgres]' pytest
+      - run: python -m pytest -q tests/postgres_schema_checks.py
+        env:
+          HOOKSCOPE_TEST_POSTGRES_URL: postgresql://hookscope:hookscope-test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/hookscope

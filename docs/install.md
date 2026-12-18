@@ -27,3 +27,16 @@ capture, rule history, delivery leases, forwarding and retention. To run
 the same cases against another backend, add a named factory to the
 parametrized `storage` fixture. Provide isolated, empty storage for each
 case and register cleanup for any resources the factory opens.
+
+## PostgreSQL schema and connection pool
+
+Install the optional dependencies with `pip install '.[postgres]'`. Code
+embedding HookScope can use `hookscope.postgres.postgres_pool(conninfo)` as a
+context manager to initialize the `hookscope` schema and borrow connections.
+Use a PostgreSQL database role that can create that schema on first use and
+apply its migrations. Pass the connection string through your application's
+secret configuration.
+
+Schema upgrades run in a single transaction and concurrent starts share a
+database lock. Opening the pool fails if the database schema is from a newer
+release. The app and CLI still use SQLite for event storage.
