@@ -11,6 +11,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TypeVar
+from urllib.parse import urlsplit
 
 from . import auth
 from .logs import LOG_FORMATS, LOG_LEVELS
@@ -98,6 +99,24 @@ def busy_timeout_from_env(env: Mapping[str, str]) -> int:
     return value
 
 
+def database_url_from_env(env: Mapping[str, str]) -> str | None:
+    value = env.get("HOOKSCOPE_DATABASE_URL", "").strip()
+    if not value:
+        return None
+    try:
+        url = urlsplit(value)
+        if (
+            value.startswith(("postgresql://", "postgres://"))
+            and (url.netloc or url.path.startswith("/"))
+            and "#" not in value
+            and not any(char.isspace() or ord(char) < 32 for char in value)
+        ):
+            return value
+    except ValueError:
+        pass
+    raise ValueError("HOOKSCOPE_DATABASE_URL must be a PostgreSQL URL (postgresql:// or postgres://)")
+
+
 def secrets_from_env(env: Mapping[str, str]) -> dict[str, str]:
     """``HOOKSCOPE_SECRET_<SOURCE>`` for every supported source that has one set."""
     secrets = {}
@@ -125,6 +144,7 @@ class Settings:
     admin_password: str | None = field(default=None, repr=False)
 
     delivery_max_age_seconds: int = DEFAULT_DELIVERY_MAX_AGE_SECONDS
+    database_url: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -165,6 +185,7 @@ class Settings:
             ),
             secrets=secrets_from_env(env),
             admin_password=auth.password_from_env(env),
+            database_url=attempt(lambda: database_url_from_env(env), None),
         )
         if errors:
             raise ConfigError(errors)

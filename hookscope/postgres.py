@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from .storage import (
     DeadLetterRecord,
@@ -17,14 +17,15 @@ from .storage import (
     EventRecord,
     ForwardRecord,
     ResendResult,
+    RuleChange,
     RuleDefinition,
 )
-from .store import DELIVERY_BATCH_SIZE, UNDIAGNOSED, redact_headers, time_bound
+from .store import DELIVERY_BATCH_SIZE, UNDIAGNOSED, _validated_rule, redact_headers, time_bound
 
 if TYPE_CHECKING:
     from psycopg import Connection
     from psycopg.rows import DictRow, TupleRow
-    from psycopg.types.json import Jsonb
+    from psycopg.types.json import Json, Jsonb
     from psycopg_pool import ConnectionPool
 
 # Serialize bootstrap across processes, including the first creation of the schema.
@@ -108,6 +109,14 @@ _MIGRATIONS = (
         "CREATE INDEX deliveries_leased_due ON hookscope.deliveries "
         "(lease_expires_at, id) WHERE state = 'leased'",
     ),
+    (
+        # Rule transforms have ordered mappings. JSON retains their original key order.
+        "ALTER TABLE hookscope.rules ALTER COLUMN definition TYPE json USING definition::json",
+        "ALTER TABLE hookscope.rule_changes "
+        "ALTER COLUMN before_definition TYPE json USING before_definition::json, "
+        "ALTER COLUMN after_definition TYPE json USING after_definition::json",
+        "ALTER TABLE hookscope.deliveries ALTER COLUMN rule_definition TYPE json USING rule_definition::json",
+    ),
 )
 
 
@@ -131,19 +140,38 @@ def _migrate(conn: Connection[TupleRow]) -> None:
         conn.execute("INSERT INTO hookscope.schema_version (version) VALUES (%s)", (version,))
 
 
+class PostgresDependencyError(RuntimeError):
+    """The optional PostgreSQL dependencies are unavailable."""
+
+
 @contextmanager
 def postgres_pool(
     conninfo: str, *, min_size: int = 1, max_size: int = 4, timeout: float = 5.0
 ) -> Iterator[ConnectionPool[Connection[TupleRow]]]:
     """Open a pool with an initialized schema and close it when the caller exits."""
     try:
+        from psycopg import Connection, Error, OperationalError
+        from psycopg.conninfo import conninfo_to_dict
         from psycopg_pool import ConnectionPool
     except ImportError:
-        raise RuntimeError("PostgreSQL support requires installing hookscope[postgres]") from None
+        raise PostgresDependencyError("PostgreSQL support requires installing hookscope[postgres]") from None
+
+    options = conninfo_to_dict(conninfo)
+    options.setdefault("connect_timeout", str(max(2, int(timeout))))
+
+    class PoolConnection(Connection):
+        @classmethod
+        def connect(cls, *args, **kwargs) -> Self:
+            try:
+                return super().connect(*args, **kwargs)
+            except Error:
+                # psycopg_pool logs connection failures. Keep driver/server text out of that log.
+                raise OperationalError("PostgreSQL connection failed") from None
 
     # Use READ COMMITTED for bootstrap even if the server configures another default.
     with ConnectionPool(
-        conninfo,
+        connection_class=PoolConnection,
+        kwargs=options,
         min_size=min_size,
         max_size=max_size,
         timeout=timeout,
@@ -153,6 +181,7 @@ def postgres_pool(
         pool.wait(timeout=timeout)
         with pool.connection() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(timeout * 1000)),))
             _migrate(conn)
         yield pool
 
@@ -167,6 +196,12 @@ def _jsonb(value: object) -> Jsonb:
     from psycopg.types.json import Jsonb
 
     return Jsonb(value)
+
+
+def _json(value: object) -> Json:
+    from psycopg.types.json import Json
+
+    return Json(value)
 
 
 def _timestamp(value: datetime) -> str:
@@ -209,6 +244,136 @@ class PostgresStore:
             conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (_WRITE_LOCK,))
             yield conn
+
+    def check_writable(self, timeout: float = 1.0) -> None:
+        try:
+            with self.pool.connection(timeout=timeout) as conn:
+                timeout_ms = str(max(1, int(timeout * 1000)))
+                conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout_ms,))
+                # A no-op statement still checks write permission and read-only transaction state.
+                conn.execute("UPDATE hookscope.events SET id = id WHERE false")
+        except Exception:
+            raise RuntimeError("PostgreSQL is not accepting writes") from None
+
+    @staticmethod
+    def _record_rule_change(
+        conn: Connection[DictRow],
+        name: str,
+        actor: str,
+        before: RuleDefinition | None,
+        after: RuleDefinition | None,
+    ) -> None:
+        if actor not in {"programmatic", "anonymous", "admin_basic", "admin_bearer"}:
+            raise ValueError("unknown rule-change actor")
+        if before == after:
+            return
+        conn.execute(
+            "INSERT INTO hookscope.rule_changes "
+            "(name, changed_at, actor, before_definition, after_definition) "
+            "VALUES (%s, clock_timestamp(), %s, %s, %s)",
+            (
+                name,
+                actor,
+                _json(before) if before is not None else None,
+                _json(after) if after is not None else None,
+            ),
+        )
+
+    @staticmethod
+    def _stored_rule(conn: Connection[DictRow], name: str) -> RuleDefinition | None:
+        row = conn.execute("SELECT definition FROM hookscope.rules WHERE name = %s", (name,)).fetchone()
+        return row["definition"] if row else None
+
+    def save_rule(
+        self, definition: RuleDefinition, *, overwrite: bool = True, actor: str = "programmatic"
+    ) -> bool:
+        rule = _validated_rule(definition)
+        after = rule.to_dict()
+        with self._write() as conn:
+            before = self._stored_rule(conn, rule.name)
+            if before is not None and not overwrite:
+                return False
+            conn.execute(
+                "INSERT INTO hookscope.rules (name, definition) VALUES (%s, %s) "
+                "ON CONFLICT (name) DO UPDATE SET definition = excluded.definition",
+                (rule.name, _json(after)),
+            )
+            self._record_rule_change(conn, rule.name, actor, before, after)
+        return True
+
+    def import_rules(self, definitions: list[RuleDefinition], *, actor: str = "programmatic") -> bool:
+        from .rules import InvalidRuleError, parse_rules
+
+        if not definitions:
+            raise InvalidRuleError("at least one rule is required")
+        for definition in definitions:
+            _validated_rule(definition)
+        validated = parse_rules(definitions)
+        with self._write() as conn:
+            if any(self._stored_rule(conn, rule.name) is not None for rule in validated):
+                return False
+            for rule in validated:
+                after = rule.to_dict()
+                conn.execute("INSERT INTO hookscope.rules VALUES (%s, %s)", (rule.name, _json(after)))
+                self._record_rule_change(conn, rule.name, actor, None, after)
+        return True
+
+    def replace_rule(self, definition: RuleDefinition, *, actor: str = "programmatic") -> bool:
+        rule = _validated_rule(definition)
+        after = rule.to_dict()
+        with self._write() as conn:
+            before = self._stored_rule(conn, rule.name)
+            if before is None:
+                return False
+            conn.execute(
+                "UPDATE hookscope.rules SET definition = %s WHERE name = %s", (_json(after), rule.name)
+            )
+            self._record_rule_change(conn, rule.name, actor, before, after)
+        return True
+
+    def delete_rule(self, name: str, *, actor: str = "programmatic") -> bool:
+        with self._write() as conn:
+            row = conn.execute(
+                "DELETE FROM hookscope.rules WHERE name = %s RETURNING definition", (name,)
+            ).fetchone()
+            if row is None:
+                return False
+            self._record_rule_change(conn, name, actor, row["definition"], None)
+        return True
+
+    def rule_history(
+        self, name: str | None = None, limit: int = 50, before_id: int | None = None
+    ) -> list[RuleChange]:
+        if type(limit) is not int or not 1 <= limit <= 501:
+            raise ValueError("history limit must be from 1 to 501")
+        if before_id is not None and (type(before_id) is not int or not 0 <= before_id < 2**63):
+            raise ValueError("invalid history cursor")
+        conditions: list[str] = []
+        params: list[str | int] = []
+        if name is not None:
+            conditions.append("name = %s")
+            params.append(name)
+        if before_id is not None:
+            conditions.append("id < %s")
+            params.append(before_id)
+        query = (
+            'SELECT id, name, changed_at, actor, before_definition AS "before", after_definition AS "after" '
+            "FROM hookscope.rule_changes"
+        )
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        with self._connection() as conn:
+            rows = conn.execute(query + " ORDER BY id DESC LIMIT %s", [*params, limit]).fetchall()
+        for row in rows:
+            row["changed_at"] = _timestamp(row["changed_at"])
+        return cast(list[RuleChange], rows)
+
+    def stored_rules(self) -> list[RuleDefinition]:
+        with self._connection() as conn:
+            return [
+                row["definition"]
+                for row in conn.execute('SELECT definition FROM hookscope.rules ORDER BY name COLLATE "C"')
+            ]
 
     def add(
         self,
@@ -272,7 +437,7 @@ class PostgresStore:
                     "INSERT INTO hookscope.deliveries "
                     "(event_id, rule, next_attempt_at, rule_definition, enqueued_at) "
                     "VALUES (%s, %s, %s, %s, %s)",
-                    [(event_id, rule["name"], now, _jsonb(rule), now) for rule in definitions],
+                    [(event_id, rule["name"], now, _json(rule), now) for rule in definitions],
                 )
             return event_id
 
@@ -399,7 +564,7 @@ class PostgresStore:
                 "INSERT INTO hookscope.deliveries "
                 "(event_id, rule, attempt, next_attempt_at, rule_definition, enqueued_at) "
                 "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (event_id, rule, attempt, now, _jsonb(snapshot), now),
+                (event_id, rule, attempt, now, _json(snapshot), now),
             )
             return row.fetchone()["id"]
 

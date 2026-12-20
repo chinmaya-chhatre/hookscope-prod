@@ -9,7 +9,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from typing import Annotated
@@ -30,6 +30,7 @@ from .curl import build_curl, redacted_headers
 from .diagnostics import Delivery, diagnose
 from .errors import ApiError
 from .limits import ForwardLimits
+from .postgres import PostgresDependencyError, PostgresStore, postgres_pool
 from .providers import PROVIDERS, delivery_id, verify
 from .replay import FORWARD_SIGNATURE_HEADER, InvalidTargetError, ReplayResult, replay_event
 from .retention import Purger, RetentionPolicy
@@ -169,7 +170,8 @@ def create_app(
     # Explicit arguments (used by tests and embedding) win over the environment.
     settings = Settings.from_env()
     logs.configure(settings.log_format, settings.log_level)
-    if store is None:
+    database_url = settings.database_url if store is None else None
+    if store is None and database_url is None:
         sqlite_store = EventStore(
             settings.db_path,
             journal_mode=settings.db_journal_mode,
@@ -184,18 +186,37 @@ def create_app(
     secrets = settings.secrets if secrets is None else secrets
     http_client = http_client or httpx.Client(timeout=REPLAY_TIMEOUT_SECONDS)
     explicit_rules = rules is not None
-    file_rule_names: set[str] = set()
-    if rules is None:
-        file_rules = load_rules(settings.rules_path)
-        file_rule_names = {rule.name for rule in file_rules}
-        rules = file_rules + [
-            rule for rule in load_rules(None, store.stored_rules()) if rule.name not in file_rule_names
+    file_rules = [] if explicit_rules else load_rules(settings.rules_path)
+    file_rule_names = {rule.name for rule in file_rules}
+
+    def initial_rules(backend: Storage) -> list[ForwardRule]:
+        return file_rules + [
+            rule for rule in load_rules(None, backend.stored_rules()) if rule.name not in file_rule_names
         ]
+
+    if rules is None:
+        rules = initial_rules(store) if store is not None else file_rules
     circuit = CircuitBreaker(clock, status_is_retryable)
     limits = ForwardLimits(clock)
     rule_lock = RLock()
     inline_delivery_lock = Lock()
-    purger = Purger(store, settings.retention if retention is None else retention, clock)
+    retention_policy = settings.retention if retention is None else retention
+    purger: Purger
+    if store is not None:
+        purger = Purger(store, retention_policy, clock)
+
+    def initialize_postgres(resources: ExitStack, url: str) -> Storage:
+        try:
+            backend = PostgresStore(resources.enter_context(postgres_pool(url)))
+            backend.check_writable()
+            return backend
+        except PostgresDependencyError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                f"PostgreSQL startup failed ({type(exc).__name__}). "
+                "Check HOOKSCOPE_DATABASE_URL, database write permissions, and schema compatibility."
+            ) from None
 
     def run_claimed_deliveries(event_id: int | None = None, *, stop: Event | None = None) -> bool:
         token = uuid4().hex
@@ -333,16 +354,26 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        stop = Event()
-        worker = Thread(target=work, args=(stop,), name="hookscope-deliveries")
-        worker.start()
-        app.state.delivery_worker_running = True
+        nonlocal store, purger, rules
+        resources = ExitStack()
         try:
-            yield
+            if database_url is not None:
+                store = await run_in_threadpool(initialize_postgres, resources, database_url)
+                if not explicit_rules:
+                    rules = await run_in_threadpool(initial_rules, store)
+                purger = Purger(store, retention_policy, clock)
+            stop = Event()
+            worker = Thread(target=work, args=(stop,), name="hookscope-deliveries")
+            worker.start()
+            app.state.delivery_worker_running = True
+            try:
+                yield
+            finally:
+                stop.set()
+                await run_in_threadpool(worker.join)
+                app.state.delivery_worker_running = False
         finally:
-            stop.set()
-            await run_in_threadpool(worker.join)
-            app.state.delivery_worker_running = False
+            await run_in_threadpool(resources.close)
 
     def decorate_events(events: list[dict]) -> None:
         """Add what the event templates show: pretty body and the forward attempts."""

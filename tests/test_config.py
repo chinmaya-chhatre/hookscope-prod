@@ -127,3 +127,38 @@ def test_delivery_max_age_is_a_positive_number_of_seconds():
     assert Settings.from_env({"HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS": "90"}).delivery_max_age_seconds == 90
     with pytest.raises(ConfigError, match="HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS must be a positive integer"):
         Settings.from_env({"HOOKSCOPE_DELIVERY_MAX_AGE_SECONDS": "0"})
+
+
+def test_postgres_startup_failure_never_creates_sqlite(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from fastapi.testclient import TestClient
+
+    from hookscope import main
+
+    url = "postgresql://user:database-secret@localhost/hookscope"
+    db = tmp_path / "unused.db"
+    monkeypatch.setenv("HOOKSCOPE_DATABASE_URL", url)
+    monkeypatch.setenv("HOOKSCOPE_DB", str(db))
+
+    @contextmanager
+    def unavailable(conninfo):
+        assert conninfo == url
+        raise RuntimeError(f"cannot open {conninfo}")
+        yield
+
+    monkeypatch.setattr(main, "postgres_pool", unavailable)
+    app = create_app()
+    with pytest.raises(RuntimeError, match="PostgreSQL startup failed") as caught, TestClient(app):
+        pytest.fail("The application started without a writable database")
+    assert "database-secret" not in str(caught.value)
+    assert not db.exists()
+
+
+def test_injected_store_takes_precedence_over_postgres_url(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("HOOKSCOPE_DATABASE_URL", "postgresql://unused.invalid/hookscope")
+    store = EventStore(str(tmp_path / "explicit.db"))
+    with TestClient(create_app(store=store, rules=[])) as client:
+        assert client.get("/readyz").status_code == 200

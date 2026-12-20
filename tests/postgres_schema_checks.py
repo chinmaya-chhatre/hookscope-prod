@@ -1,12 +1,18 @@
 """PostgreSQL bootstrap checks run with a dedicated CI database."""
 
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 
 import hookscope.postgres as postgres
+from hookscope.main import create_app
+from hookscope.rules import ForwardRule
+
+VERSIONS = [(1,), (2,), (3,), (4,)]
 
 
 @pytest.fixture
@@ -20,7 +26,7 @@ def test_concurrent_bootstrap_and_reopen(dsn):
             return conn.execute("SELECT version FROM hookscope.schema_version").fetchall()
 
     with ThreadPoolExecutor(max_workers=2) as workers:
-        assert list(workers.map(lambda _: versions(), range(2))) == [[(1,), (2,), (3,)], [(1,), (2,), (3,)]]
+        assert list(workers.map(lambda _: versions(), range(2))) == [VERSIONS, VERSIONS]
 
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
         tables = conn.execute(
@@ -51,7 +57,7 @@ def test_concurrent_bootstrap_and_reopen(dsn):
                 "INSERT INTO hookscope.deliveries (event_id, rule, next_attempt_at, enqueued_at) "
                 "VALUES (-1, 'example', 0, 0)"
             )
-        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == [(1,), (2,), (3,)]
+        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == VERSIONS
 
 
 def test_failed_upgrade_rolls_back_and_closes_pool(dsn, monkeypatch):
@@ -69,15 +75,56 @@ def test_failed_upgrade_rolls_back_and_closes_pool(dsn, monkeypatch):
 
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
         assert conn.execute("SELECT to_regclass('hookscope.rollback_probe')").fetchone() == (None,)
-        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == [(1,), (2,), (3,)]
+        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == VERSIONS
 
 
 def test_refuses_schema_from_newer_release(dsn):
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
-        conn.execute("INSERT INTO hookscope.schema_version VALUES (4)")
+        conn.execute("INSERT INTO hookscope.schema_version VALUES (5)")
     try:
         with pytest.raises(RuntimeError, match="schema is newer"), postgres.postgres_pool(dsn):
             pytest.fail("Pool opened with a newer schema")
     finally:
         with psycopg.connect(dsn) as conn:
-            conn.execute("DELETE FROM hookscope.schema_version WHERE version = 4")
+            conn.execute("DELETE FROM hookscope.schema_version WHERE version = 5")
+
+
+def test_application_selects_postgres_and_reloads_persisted_data(dsn, monkeypatch, tmp_path):
+    sqlite_path = tmp_path / "unused.db"
+    monkeypatch.setenv("HOOKSCOPE_DATABASE_URL", dsn)
+    monkeypatch.setenv("HOOKSCOPE_DB", str(sqlite_path))
+    monkeypatch.delenv("HOOKSCOPE_ADMIN_PASSWORD", raising=False)
+    definition = ForwardRule("startup-test", "https://example.test/hooks", enabled=False).to_dict()
+
+    app = create_app(secrets={})
+    with TestClient(app) as client:
+        assert client.get("/readyz").status_code == 200
+        created = client.post("/api/rules", json=definition)
+        assert created.status_code == 201, created.text
+        response = client.post("/hooks/generic", json={"message": "persisted"})
+        assert response.status_code == 202
+        event_id = response.json()["id"]
+
+    with TestClient(app) as client:
+        assert json.loads(client.get(f"/api/events/{event_id}").json()["body"]) == {"message": "persisted"}
+        assert any(rule["name"] == "startup-test" for rule in client.get("/api/rules").json())
+        updated = {**definition, "target_url": "https://example.test/other"}
+        assert client.put("/api/rules/startup-test", json=updated).status_code == 200
+        assert client.delete("/api/rules/startup-test").status_code == 200
+
+    with postgres.postgres_pool(dsn) as pool:
+        storage = postgres.PostgresStore(pool)
+        rows = storage.rule_history(name="startup-test")
+        assert [(row["before"], row["after"]) for row in rows] == [
+            (updated, None), (definition, updated), (None, definition)
+        ]
+    assert not sqlite_path.exists()
+
+
+def test_startup_rejects_read_only_database(dsn, monkeypatch):
+    separator = "&" if "?" in dsn else "?"
+    monkeypatch.setenv(
+        "HOOKSCOPE_DATABASE_URL", dsn + separator + "options=-c%20default_transaction_read_only%3Don"
+    )
+    with pytest.raises(RuntimeError, match="PostgreSQL startup failed"), TestClient(create_app(rules=[])):
+        pytest.fail("The application started on a read-only database")

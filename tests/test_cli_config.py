@@ -24,3 +24,27 @@ def test_config_reports_invalid_settings(monkeypatch, capsys):
 
     assert main(["config"]) == 2
     assert "HOOKSCOPE_MAX_BODY_BYTES" in capsys.readouterr().err
+
+
+def test_postgres_url_is_masked_in_cli_output(monkeypatch, capsys):
+    url = "postgresql://user:database-secret@localhost/hookscope"
+    monkeypatch.setenv("HOOKSCOPE_DATABASE_URL", url)
+
+    assert main(["config"]) == 0
+    result = capsys.readouterr()
+    assert json.loads(result.out)["database_url"] == "********"
+    assert url not in result.out and "database-secret" not in result.out
+
+    assert main(["serve", "--check"]) == 0
+    result = capsys.readouterr()
+    assert "database: PostgreSQL" in result.out
+    assert url not in result.out and "database-secret" not in result.out
+
+
+def test_bad_postgres_url_is_rejected_without_echoing_secret(monkeypatch, capsys):
+    monkeypatch.setenv("HOOKSCOPE_DATABASE_URL", "mysql://user:database-secret@localhost/hookscope")
+
+    assert main(["config"]) == 2
+    result = capsys.readouterr()
+    assert "HOOKSCOPE_DATABASE_URL" in result.err
+    assert "database-secret" not in result.err

@@ -441,6 +441,7 @@ def show_config(args: argparse.Namespace) -> int:
 
     values = asdict(settings)
     values["secrets"] = {source: "********" for source in settings.secrets}
+    values["database_url"] = "********" if settings.database_url else None
     values["admin_password"] = "********" if settings.admin_password else None
     print(json.dumps(values, indent=2, sort_keys=True))
     return 0
@@ -459,7 +460,7 @@ def describe(settings: Settings, host: str, port: int) -> str:
     return "\n".join(
         [
             f"listening on http://{host}:{port}",
-            f"database: {settings.db_path}",
+            "database: PostgreSQL" if settings.database_url else f"database: {settings.db_path}",
             f"rules: {settings.rules_path or 'none'}",
             f"secrets set for: {', '.join(configured) if configured else 'none'}"
             + (f" (of {', '.join(sorted(PROVIDERS))})" if not configured else ""),

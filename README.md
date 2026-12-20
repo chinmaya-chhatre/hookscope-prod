@@ -439,6 +439,7 @@ values stop the app with one error that lists every problem, not just the first.
 | Variable | Purpose | Default |
 |---|---|---|
 | `HOOKSCOPE_DB` | SQLite file path | `hookscope.db` |
+| `HOOKSCOPE_DATABASE_URL` | PostgreSQL connection URL. When set, the server uses PostgreSQL instead of the SQLite file. | unset |
 | `HOOKSCOPE_DB_JOURNAL_MODE` | `wal` or `delete` (the classic journal, for network filesystems where WAL does not work) | `wal` |
 | `HOOKSCOPE_DB_BUSY_TIMEOUT_MS` | How long a connection waits for the database when another writer holds it | `5000` |
 | `HOOKSCOPE_LOG_FORMAT` | `text` or `json` (one JSON object per line, with the request id) | `text` |
@@ -532,7 +533,21 @@ while it holds the lease. PostgreSQL supports literal case-insensitive substring
 captured bodies and headers, date filters, cursor pagination and retention with cascading
 cleanup of delivery jobs and forward attempts. Automatic retention can protect events with
 pending or leased jobs. Search treats NUL as a replacement character and preserves the
-stored bytes for retrieval and replay. The HookScope server still uses SQLite.
+stored bytes for retrieval and replay.
+
+Install with `pip install 'hookscope[postgres]'`, set `HOOKSCOPE_DATABASE_URL` in the
+server environment, and start `hookscope serve`. The URL accepts `postgresql://`
+and `postgres://` schemes. Supply credentials through your deployment's secret
+store, and configure TLS in the connection URL as required by your database.
+
+Startup connects, applies migrations to the `hookscope` schema, and checks that the
+database is writable before accepting requests. Use a database role that can create
+and migrate the schema and read and write its tables. `/readyz` continues to check
+writability after startup. The server exits on startup failure, and does not fall back
+to SQLite. `hookscope config` masks the URL and `hookscope serve --check` only checks
+configuration syntax. Existing SQLite data stays in its file when the server switches
+backends. ASGI hosts must enable lifespan events for PostgreSQL.
+
 
 ## Running tests
 
