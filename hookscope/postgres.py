@@ -19,7 +19,7 @@ from .storage import (
     ResendResult,
     RuleDefinition,
 )
-from .store import DELIVERY_BATCH_SIZE, UNDIAGNOSED, redact_headers
+from .store import DELIVERY_BATCH_SIZE, UNDIAGNOSED, redact_headers, time_bound
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -95,6 +95,18 @@ _MIGRATIONS = (
     ),
     (
         "ALTER TABLE hookscope.events ALTER COLUMN body TYPE bytea USING convert_to(body, 'UTF8')",
+    ),
+    (
+        "CREATE INDEX events_received_at ON hookscope.events (received_at)",
+        "CREATE INDEX events_source_id ON hookscope.events (source, id DESC)",
+        "CREATE INDEX events_delivery_lookup ON hookscope.events "
+        "(source, delivery_id, verification, id) WHERE delivery_id IS NOT NULL",
+        "CREATE INDEX forwards_event_rule ON hookscope.forwards (event_id, rule, id DESC)",
+        "CREATE INDEX deliveries_event_rule ON hookscope.deliveries (event_id, rule, id DESC)",
+        "CREATE INDEX deliveries_pending_due ON hookscope.deliveries "
+        "(next_attempt_at, id) WHERE state = 'pending'",
+        "CREATE INDEX deliveries_leased_due ON hookscope.deliveries "
+        "(lease_expires_at, id) WHERE state = 'leased'",
     ),
 )
 
@@ -268,6 +280,94 @@ class PostgresStore:
         with self._connection() as conn:
             row = conn.execute("SELECT * FROM hookscope.events WHERE id = %s", (event_id,)).fetchone()
         return _event_record(row) if row is not None else None
+
+    def list(
+        self,
+        limit: int = 50,
+        source: str | None = None,
+        q: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        verification: str | None = None,
+        before_id: int | None = None,
+        *,
+        duplicates_only: bool = False,
+    ) -> list[EventRecord]:
+        """List newest events first, with literal substring matching and cursor filters."""
+        conditions: list[str] = []
+        params: list[str | int] = []
+        if before_id is not None:
+            conditions.append("id < %s")
+            params.append(before_id)
+        if source:
+            conditions.append("source = %s")
+            params.append(source)
+        if verification:
+            conditions.append("verification = %s")
+            params.append(verification)
+        if duplicates_only:
+            conditions.append("duplicate_of IS NOT NULL")
+        if since:
+            conditions.append("received_at >= %s::timestamptz")
+            params.append(time_bound(since))
+        if until:
+            conditions.append("received_at < %s::timestamptz")
+            params.append(time_bound(until, end=True))
+        if q:
+            term = q.replace("\x00", "\ufffd")
+            pattern = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+            # PostgreSQL text cannot represent NUL. Replace NUL only in the search
+            # projection, preserving all stored bytes for retrieval and replay.
+            conditions.append(
+                r"""
+                (convert_from(
+                    CASE WHEN position(decode('00', 'hex') IN body) > 0 THEN
+                        decode(replace(replace(
+                            regexp_replace(encode(body, 'hex'), '([0-9a-f]{2})',
+                                           $replacement$:\1$replacement$, 'g'),
+                            ':00', ':efbfbd'), ':', ''), 'hex')
+                    ELSE body END, 'UTF8') ILIKE %s ESCAPE '!'
+                 OR headers::text ILIKE %s ESCAPE '!')
+                """
+            )
+            params.extend((pattern, pattern))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM hookscope.events{where} ORDER BY id DESC LIMIT %s",
+                [*params, None if limit < 0 else limit],
+            ).fetchall()
+        return [_event_record(row) for row in rows]
+
+    def purge(
+        self,
+        older_than: str | None = None,
+        keep_last: int | None = None,
+        *,
+        protect_active_deliveries: bool = False,
+    ) -> int:
+        """Delete matching events and their dependent records in one transaction."""
+        conditions: list[str] = []
+        params: list[str | int] = []
+        if older_than:
+            conditions.append("received_at < %s::timestamptz")
+            params.append(time_bound(older_than))
+        if keep_last is not None:
+            if keep_last < 0:
+                raise ValueError("keep_last must be >= 0")
+            conditions.append("id NOT IN (SELECT id FROM hookscope.events ORDER BY id DESC LIMIT %s)")
+            params.append(keep_last)
+        if not conditions:
+            return 0
+        where = "(" + " OR ".join(conditions) + ")"
+        if protect_active_deliveries:
+            where += (
+                " AND NOT EXISTS (SELECT 1 FROM hookscope.deliveries "
+                "WHERE event_id = events.id AND state IN ('pending', 'leased'))"
+            )
+        # Share the write lock with queue changes so retention cannot race a claim.
+        with self._write() as conn:
+            return conn.execute(f"DELETE FROM hookscope.events WHERE {where}", params).rowcount
 
     def enqueue_resend(
         self, event_id: int, definition: RuleDefinition, now: float

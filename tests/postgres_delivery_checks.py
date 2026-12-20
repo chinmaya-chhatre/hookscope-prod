@@ -137,3 +137,59 @@ def test_lease_expiry_and_release(storage):
     storage.add("github", {}, "old job", "valid", "", select_deliveries=lambda _: [RULE])
     assert storage.claim_deliveries("worker", time.time() + 120, 60, max_age_seconds=60) == []
     assert storage.queue_depth() == 0
+
+
+def test_search_literals_filters_and_cursor(storage):
+    first = storage.add("github", {}, "Café\x00Alpha!%_Beta", "valid", "", delivery_id="one")
+    duplicate = storage.add(
+        "github", {"x-label": "ALPHA!%_BETA"}, "retry", "valid", "", delivery_id="one"
+    )
+    storage.add("github", {}, "alpha!XXbeta", "valid", "")
+    storage.add("stripe", {}, "alpha!%_beta", "valid", "")
+    storage.add("github", {}, "alpha!%_beta", "invalid", "")
+    filters = {"source": "github", "q": "Alpha!%_beta", "verification": "valid"}
+    page = storage.list(limit=1, **filters)
+    assert [event["id"] for event in page] == [duplicate]
+    assert [event["id"] for event in storage.list(before_id=duplicate, **filters)] == [first]
+    assert [event["id"] for event in storage.list(duplicates_only=True, **filters)] == [duplicate]
+    assert [event["id"] for event in storage.list(q="café")] == [first]
+    assert [event["id"] for event in storage.list(q="é\x00Alpha")] == [first]
+    assert storage.get(first)["body"] == "Café\x00Alpha!%_Beta"
+    assert storage.list(limit=0) == []
+    with pytest.raises(ValueError):
+        storage.list(since="not-a-date")
+
+
+def test_search_dates_and_purge_cascade(storage):
+    old = storage.add("github", {}, "old", "valid", "", select_deliveries=lambda _: [RULE])
+    active = storage.add("github", {}, "active", "valid", "", select_deliveries=lambda _: [RULE])
+    recent = storage.add("github", {}, "recent", "valid", "")
+    storage.add_forward(old, "support", TARGET, 200, 5, delivery_state="completed")
+    storage.add_forward(active, "support", TARGET, 503, 5)
+    storage.claim_deliveries("worker", time.time(), 60, active)
+    with storage.pool.connection() as conn:
+        conn.execute(
+            "UPDATE hookscope.events SET received_at = CASE id "
+            "WHEN %s THEN '2026-01-01 23:59:59Z'::timestamptz "
+            "WHEN %s THEN '2026-01-02 00:00:00Z'::timestamptz "
+            "ELSE '2026-01-03 00:00:00Z'::timestamptz END",
+            (old, active),
+        )
+
+    page = storage.list(since="2026-01-02T01:00:00+01:00", until="2026-01-02")
+    assert [event["id"] for event in page] == [active]
+    assert [event["id"] for event in storage.list(until="2026-01-01T23:59:59Z")] == [old]
+    assert storage.purge() == 0
+    with pytest.raises(ValueError, match="keep_last"):
+        storage.purge(keep_last=-1)
+    assert storage.purge(older_than="2026-01-02", keep_last=1, protect_active_deliveries=True) == 1
+    assert storage.get(old) is None
+    assert storage.list_forwards(old) == []
+    assert [event["id"] for event in storage.list()] == [recent, active]
+    assert storage.queue_depth() == 1
+    assert storage.purge(keep_last=1) == 1
+    assert storage.list_forwards(active) == []
+    assert storage.queue_depth() == 0
+    with storage.pool.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM hookscope.deliveries").fetchone() == (0,)
+    assert storage.purge(keep_last=0) == 1

@@ -528,7 +528,11 @@ The [durable forwarding decision](docs/durable-delivery.md) describes how forwar
 The optional `hookscope[postgres]` extra provides a PostgreSQL pool and a `PostgresStore`
 for event capture, forward attempt history, and the durable delivery queue. Event capture
 and initial queue entries commit together, and a worker can record a claimed attempt only
-while it holds the lease. The HookScope server still uses SQLite.
+while it holds the lease. PostgreSQL supports literal case-insensitive substring search of
+captured bodies and headers, date filters, cursor pagination and retention with cascading
+cleanup of delivery jobs and forward attempts. Automatic retention can protect events with
+pending or leased jobs. Search treats NUL as a replacement character and preserves the
+stored bytes for retrieval and replay. The HookScope server still uses SQLite.
 
 ## Running tests
 
