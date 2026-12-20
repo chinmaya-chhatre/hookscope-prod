@@ -523,6 +523,13 @@ provider ──POST /hooks/{source}──▶ FastAPI ──▶ signatures.verify
 
 The [durable forwarding decision](docs/durable-delivery.md) describes how forwarding works today and how a persistent queue would recover work after a process exit.
 
+### PostgreSQL persistence
+
+The optional `hookscope[postgres]` extra provides a PostgreSQL pool and a `PostgresStore`
+for event capture, forward attempt history, and the durable delivery queue. Event capture
+and initial queue entries commit together, and a worker can record a claimed attempt only
+while it holds the lease. The HookScope server still uses SQLite.
+
 ## Running tests
 
 ```bash

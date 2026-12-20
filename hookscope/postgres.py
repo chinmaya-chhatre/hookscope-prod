@@ -1,14 +1,30 @@
-"""Connection pooling and versioned schema for PostgreSQL storage."""
+"""PostgreSQL connection pooling, schema, and event and delivery persistence."""
 
 from __future__ import annotations
 
+import base64
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, cast
+
+from .storage import (
+    DeadLetterRecord,
+    DeliveryExpiryReason,
+    DeliveryJob,
+    DeliverySelector,
+    EventRecord,
+    ForwardRecord,
+    ResendResult,
+    RuleDefinition,
+)
+from .store import DELIVERY_BATCH_SIZE, UNDIAGNOSED, redact_headers
 
 if TYPE_CHECKING:
     from psycopg import Connection
-    from psycopg.rows import TupleRow
+    from psycopg.rows import DictRow, TupleRow
+    from psycopg.types.json import Jsonb
     from psycopg_pool import ConnectionPool
 
 # Serialize bootstrap across processes, including the first creation of the schema.
@@ -77,6 +93,9 @@ _MIGRATIONS = (
         )
         """,
     ),
+    (
+        "ALTER TABLE hookscope.events ALTER COLUMN body TYPE bytea USING convert_to(body, 'UTF8')",
+    ),
 )
 
 
@@ -124,3 +143,405 @@ def postgres_pool(
             conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             _migrate(conn)
         yield pool
+
+
+# Serialize the multi-statement queue changes and event deduplication across pools.
+# The transaction releases the lock before any worker makes a network request.
+_WRITE_LOCK = _MIGRATION_LOCK + 1
+_UNIX_TIME = "EXTRACT(EPOCH FROM clock_timestamp())::double precision"
+
+
+def _jsonb(value: object) -> Jsonb:
+    from psycopg.types.json import Jsonb
+
+    return Jsonb(value)
+
+
+def _timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _event_record(row: DictRow) -> EventRecord:
+    row["received_at"] = _timestamp(row["received_at"])
+    row["body"] = row["body"].decode("utf-8")
+    return cast(EventRecord, row)
+
+
+def _forward_record(row: DictRow) -> ForwardRecord:
+    row["forwarded_at"] = _timestamp(row["forwarded_at"])
+    return cast(ForwardRecord, row)
+
+
+class PostgresStore:
+    """Event and delivery persistence using an initialized PostgreSQL pool."""
+
+    def __init__(self, pool: ConnectionPool[Connection[TupleRow]]) -> None:
+        self.pool = pool
+
+    @contextmanager
+    def _connection(self) -> Iterator[Connection[DictRow]]:
+        from psycopg.rows import dict_row
+
+        with self.pool.connection() as conn:
+            # Restore the pool's row factory when returning this connection.
+            previous = conn.row_factory
+            conn.row_factory = dict_row
+            try:
+                yield cast("Connection[DictRow]", conn)
+            finally:
+                conn.row_factory = previous
+
+    @contextmanager
+    def _write(self) -> Iterator[Connection[DictRow]]:
+        with self._connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (_WRITE_LOCK,))
+            yield conn
+
+    def add(
+        self,
+        source: str,
+        headers: dict[str, str],
+        body: str,
+        verification: str,
+        reason: str,
+        raw_body: bytes | None = None,
+        request_id: str | None = None,
+        diagnosis: dict[str, str] | None = None,
+        delivery_id: str | None = None,
+        *,
+        select_deliveries: DeliverySelector | None = None,
+    ) -> int:
+        """Save a capture and its initial delivery jobs in the same transaction."""
+        body_base64 = None
+        if raw_body is not None:
+            try:
+                raw_body.decode("utf-8")
+            except UnicodeDecodeError:
+                body_base64 = base64.b64encode(raw_body).decode()
+        with self._write() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO hookscope.events
+                    (source, received_at, headers, body, verification, reason, body_base64,
+                     request_id, diagnosis, delivery_id, duplicate_of)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, (
+                    SELECT COALESCE(duplicate_of, id) FROM hookscope.events
+                    WHERE source = %s AND delivery_id = %s AND verification = %s
+                      AND verification IN ('valid', 'no_secret') ORDER BY id LIMIT 1
+                ))
+                RETURNING *
+                """,
+                (
+                    source,
+                    datetime.now(UTC).replace(microsecond=0),
+                    _jsonb(redact_headers(headers)),
+                    body.encode("utf-8"),
+                    verification,
+                    reason,
+                    body_base64,
+                    request_id,
+                    _jsonb(diagnosis) if diagnosis else None,
+                    delivery_id,
+                    source,
+                    delivery_id,
+                    verification,
+                ),
+            ).fetchone()
+            event_id = row["id"]
+            if (
+                select_deliveries is not None
+                and verification in ("valid", "no_secret")
+                and row["duplicate_of"] is None
+            ):
+                definitions = select_deliveries(_event_record(row))
+                now = time.time()
+                conn.cursor().executemany(
+                    "INSERT INTO hookscope.deliveries "
+                    "(event_id, rule, next_attempt_at, rule_definition, enqueued_at) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    [(event_id, rule["name"], now, _jsonb(rule), now) for rule in definitions],
+                )
+            return event_id
+
+    def get(self, event_id: int) -> EventRecord | None:
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM hookscope.events WHERE id = %s", (event_id,)).fetchone()
+        return _event_record(row) if row is not None else None
+
+    def enqueue_resend(
+        self, event_id: int, definition: RuleDefinition, now: float
+    ) -> ResendResult:
+        """Queue exactly one additional attempt, serialized against claims and other resends."""
+        rule = definition["name"]
+        with self._write() as conn:
+            if conn.execute("SELECT 1 FROM hookscope.events WHERE id = %s", (event_id,)).fetchone() is None:
+                return "event_not_found"
+            active = conn.execute(
+                "SELECT 1 FROM hookscope.deliveries WHERE event_id = %s AND rule = %s "
+                "AND state IN ('pending', 'leased') LIMIT 1",
+                (event_id, rule),
+            ).fetchone()
+            if active is not None:
+                return "delivery_in_progress"
+            previous = conn.execute(
+                "SELECT attempt FROM hookscope.forwards WHERE event_id = %s AND rule = %s "
+                "ORDER BY id DESC LIMIT 1",
+                (event_id, rule),
+            ).fetchone()
+            if previous is None:
+                return "forward_not_found"
+            attempt = previous["attempt"]
+            # The worker uses absolute attempt numbers. Allow one more without resetting history.
+            retry = cast(RuleDefinition, definition["retry"])
+            snapshot = {**definition, "retry": {**retry, "attempts": attempt + 1}}
+            row = conn.execute(
+                "INSERT INTO hookscope.deliveries "
+                "(event_id, rule, attempt, next_attempt_at, rule_definition, enqueued_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (event_id, rule, attempt, now, _jsonb(snapshot), now),
+            )
+            return row.fetchone()["id"]
+
+    def add_forward(
+        self,
+        event_id: int,
+        rule: str,
+        target_url: str,
+        status_code: int | None,
+        elapsed_ms: int,
+        error: str = "",
+        attempt: int = 1,
+        *,
+        delivery_state: str | None = None,
+        delivery_claim: tuple[int, str] | None = None,
+        delivery_next_attempt_at: float | None = None,
+    ) -> int | None:
+        with self._write() as conn:
+            if delivery_claim is not None:
+                delivery_id, token = delivery_claim
+                # Reject stale workers before either the job or its attempt history is changed.
+                updated = conn.execute(
+                    "UPDATE hookscope.deliveries SET attempt = %s, state = %s, "
+                    "next_attempt_at = COALESCE(%s, next_attempt_at), "
+                    "lease_token = CASE WHEN %s::text = 'leased' THEN lease_token END, "
+                    "lease_expires_at = CASE WHEN %s::text = 'leased' THEN lease_expires_at END "
+                    "WHERE id = %s AND event_id = %s AND rule = %s AND state = 'leased' AND lease_token = %s "
+                    f"AND lease_expires_at > {_UNIX_TIME}",
+                    (
+                        attempt,
+                        delivery_state,
+                        delivery_next_attempt_at,
+                        delivery_state,
+                        delivery_state,
+                        delivery_id,
+                        event_id,
+                        rule,
+                        token,
+                    ),
+                )
+                if not updated.rowcount:
+                    return None
+            cur = conn.execute(
+                "INSERT INTO hookscope.forwards "
+                "(event_id, rule, target_url, forwarded_at, status_code, elapsed_ms, error, attempt) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (
+                    event_id,
+                    rule,
+                    target_url,
+                    datetime.now(UTC).replace(microsecond=0),
+                    status_code,
+                    elapsed_ms,
+                    error,
+                    attempt,
+                ),
+            )
+            if delivery_state is not None and delivery_claim is None:
+                conn.execute(
+                    "UPDATE hookscope.deliveries SET attempt = %s, state = %s "
+                    "WHERE event_id = %s AND rule = %s AND state = 'pending'",
+                    (attempt, delivery_state, event_id, rule),
+                )
+            return cur.fetchone()["id"]
+
+    def claim_deliveries(
+        self,
+        token: str,
+        now: float,
+        lease_seconds: int,
+        event_id: int | None = None,
+        *,
+        max_age_seconds: int | None = None,
+    ) -> list[DeliveryJob]:
+        """Expire old available jobs, then lease a bounded batch for one event."""
+        due = (
+            "((state = 'pending' AND next_attempt_at <= %s) "
+            "OR (state = 'leased' AND lease_expires_at <= %s))"
+        )
+        with self._write() as conn:
+            if max_age_seconds is not None:
+                where = "" if event_id is None else " AND event_id = %s"
+                # Bound the subtraction to representable Unix timestamps even for a large setting.
+                cutoff = now - min(now, max_age_seconds)
+                args = (cutoff, now) if event_id is None else (cutoff, now, event_id)
+                conn.execute(
+                    "UPDATE hookscope.deliveries SET state = 'expired', expiry_reason = 'max_age_exceeded', "
+                    "lease_token = NULL, lease_expires_at = NULL "
+                    "WHERE enqueued_at <= %s AND state IN ('pending', 'leased') "
+                    "AND (state = 'pending' OR lease_expires_at <= %s)" + where,
+                    args,
+                )
+            if event_id is None:
+                row = conn.execute(
+                    f"SELECT event_id FROM hookscope.deliveries WHERE {due} "
+                    "ORDER BY next_attempt_at, id LIMIT 1",
+                    (now, now),
+                ).fetchone()
+                if row is None:
+                    return []
+                event_id = row["event_id"]
+            rows = conn.execute(
+                "SELECT id, event_id, attempt, rule_definition::text AS rule_definition, enqueued_at "
+                "FROM hookscope.deliveries "
+                f"WHERE event_id = %s AND {due} ORDER BY id LIMIT %s",
+                (event_id, now, now, DELIVERY_BATCH_SIZE),
+            ).fetchall()
+            conn.cursor().executemany(
+                "UPDATE hookscope.deliveries SET state = 'leased', lease_token = %s, lease_expires_at = %s "
+                "WHERE id = %s",
+                [(token, now + lease_seconds, row["id"]) for row in rows],
+            )
+        return [cast(DeliveryJob, dict(row)) for row in rows]
+
+    def renew_deliveries(self, token: str, lease_seconds: int) -> bool:
+        with self._write() as conn:
+            updated = conn.execute(
+                f"UPDATE hookscope.deliveries SET lease_expires_at = {_UNIX_TIME} + %s "
+                f"WHERE state = 'leased' AND lease_token = %s AND lease_expires_at > {_UNIX_TIME}",
+                (lease_seconds, token),
+            )
+            return bool(updated.rowcount)
+
+    def release_deliveries(self, token: str) -> None:
+        """Return this worker's unfinished claims to the queue without changing their schedule."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE hookscope.deliveries SET state = 'pending', "
+                "lease_token = NULL, lease_expires_at = NULL "
+                "WHERE state = 'leased' AND lease_token = %s "
+                f"AND lease_expires_at > {_UNIX_TIME}",
+                (token,),
+            )
+
+    def expire_delivery(
+        self, delivery_id: int, token: str, reason: DeliveryExpiryReason
+    ) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE hookscope.deliveries SET state = 'expired', expiry_reason = %s, "
+                "lease_token = NULL, lease_expires_at = NULL "
+                "WHERE id = %s AND state = 'leased' AND lease_token = %s "
+                f"AND lease_expires_at > {_UNIX_TIME}",
+                (reason, delivery_id, token),
+            )
+
+    def count(self) -> int:
+        with self._connection() as conn:
+            row = conn.execute("SELECT COUNT(*) AS total FROM hookscope.events").fetchone()
+        return row["total"]
+
+    def queue_depth(self) -> int:
+        """Count outstanding jobs, including delayed retries and leased jobs."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total FROM hookscope.deliveries WHERE state IN ('pending', 'leased')"
+            ).fetchone()
+            return row["total"]
+
+    def delivery_counts(self) -> list[tuple[str, str, int]]:
+        """Stored deliveries per (source, verification)."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT source, verification, COUNT(*) AS total FROM hookscope.events "
+                "GROUP BY source, verification"
+            ).fetchall()
+        return [(row["source"], row["verification"], row["total"]) for row in rows]
+
+    def failure_counts(self) -> list[tuple[str, str, int]]:
+        """Rejected deliveries (``invalid`` or ``unsigned``) per (source, diagnosed cause).
+
+        Events stored before diagnoses existed, or whose diagnosis could not be read, count under
+        ``undiagnosed``.
+        """
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT source, diagnosis, COUNT(*) AS total FROM hookscope.events "
+                "WHERE verification IN ('invalid', 'unsigned') GROUP BY source, diagnosis"
+            ).fetchall()
+        counts: dict[tuple[str, str], int] = {}
+        for row in rows:
+            cause = (row["diagnosis"] or {}).get("cause") or UNDIAGNOSED
+            key = row["source"], cause
+            counts[key] = counts.get(key, 0) + row["total"]
+        return [(source, cause, count) for (source, cause), count in counts.items()]
+
+    def forward_counts(self) -> list[tuple[str, str, int]]:
+        """Forward attempts per (rule, outcome), where outcome is "success" for a 2xx."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT rule, CASE WHEN status_code BETWEEN 200 AND 299 THEN 'success' "
+                "ELSE 'failure' END AS outcome, COUNT(*) AS total FROM hookscope.forwards "
+                "GROUP BY rule, outcome"
+            ).fetchall()
+        return [(row["rule"], row["outcome"], row["total"]) for row in rows]
+
+    def list_forwards(self, event_id: int) -> list[ForwardRecord]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM hookscope.forwards WHERE event_id = %s ORDER BY id", (event_id,)
+            ).fetchall()
+        return [_forward_record(row) for row in rows]
+
+    def latest_forwards(self) -> list[ForwardRecord]:
+        """The most recent attempt for each (event, rule) pair, newest first."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM hookscope.forwards WHERE id IN "
+                "(SELECT MAX(id) FROM hookscope.forwards GROUP BY event_id, rule) ORDER BY id DESC"
+            ).fetchall()
+        return [_forward_record(row) for row in rows]
+
+    def dead_letter_candidates(self) -> list[DeadLetterRecord]:
+        """Return queue dead letters and legacy attempts that need classification."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.*, d.state AS delivery_state, d.attempt AS delivery_attempt
+                FROM hookscope.forwards AS f
+                LEFT JOIN hookscope.deliveries AS d ON d.id = (
+                    SELECT id FROM hookscope.deliveries WHERE event_id = f.event_id AND rule = f.rule
+                    ORDER BY id DESC LIMIT 1
+                )
+                WHERE f.id IN (SELECT MAX(id) FROM hookscope.forwards GROUP BY event_id, rule)
+                  AND (
+                    d.id IS NULL OR d.state = 'dead_letter'
+                    OR (d.state = 'completed' AND f.attempt > d.attempt)
+                  )
+                ORDER BY f.id DESC
+                """
+            ).fetchall()
+        return [cast(DeadLetterRecord, _forward_record(row)) for row in rows]
+
+    def forwards_by_event(self, event_ids: list[int]) -> dict[int, list[ForwardRecord]]:
+        grouped: dict[int, list[ForwardRecord]] = {event_id: [] for event_id in event_ids}
+        if not grouped:
+            return grouped
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM hookscope.forwards WHERE event_id = ANY(%s) ORDER BY id",
+                (event_ids,),
+            ).fetchall()
+        for row in rows:
+            grouped[row["event_id"]].append(_forward_record(row))
+        return grouped

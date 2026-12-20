@@ -79,6 +79,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install '.[postgres]' pytest
-      - run: python -m pytest -q tests/postgres_schema_checks.py
+      - run: python -m pytest -q tests/postgres_schema_checks.py tests/postgres_delivery_checks.py
         env:
           HOOKSCOPE_TEST_POSTGRES_URL: postgresql://hookscope:hookscope-test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/hookscope

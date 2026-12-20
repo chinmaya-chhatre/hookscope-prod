@@ -20,7 +20,7 @@ def test_concurrent_bootstrap_and_reopen(dsn):
             return conn.execute("SELECT version FROM hookscope.schema_version").fetchall()
 
     with ThreadPoolExecutor(max_workers=2) as workers:
-        assert list(workers.map(lambda _: versions(), range(2))) == [[(1,)], [(1,)]]
+        assert list(workers.map(lambda _: versions(), range(2))) == [[(1,), (2,)], [(1,), (2,)]]
 
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
         tables = conn.execute(
@@ -39,7 +39,7 @@ def test_concurrent_bootstrap_and_reopen(dsn):
                 "INSERT INTO hookscope.deliveries (event_id, rule, next_attempt_at, enqueued_at) "
                 "VALUES (-1, 'example', 0, 0)"
             )
-        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == [(1,)]
+        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == [(1,), (2,)]
 
 
 def test_failed_upgrade_rolls_back_and_closes_pool(dsn, monkeypatch):
@@ -57,15 +57,15 @@ def test_failed_upgrade_rolls_back_and_closes_pool(dsn, monkeypatch):
 
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
         assert conn.execute("SELECT to_regclass('hookscope.rollback_probe')").fetchone() == (None,)
-        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == [(1,)]
+        assert conn.execute("SELECT version FROM hookscope.schema_version").fetchall() == [(1,), (2,)]
 
 
 def test_refuses_schema_from_newer_release(dsn):
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
-        conn.execute("INSERT INTO hookscope.schema_version VALUES (2)")
+        conn.execute("INSERT INTO hookscope.schema_version VALUES (3)")
     try:
         with pytest.raises(RuntimeError, match="schema is newer"), postgres.postgres_pool(dsn):
             pytest.fail("Pool opened with a newer schema")
     finally:
         with psycopg.connect(dsn) as conn:
-            conn.execute("DELETE FROM hookscope.schema_version WHERE version = 2")
+            conn.execute("DELETE FROM hookscope.schema_version WHERE version = 3")
