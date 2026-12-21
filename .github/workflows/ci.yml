@@ -55,6 +55,31 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: docker build -t hookscope .
+      - name: Generate local test passwords
+        id: compose-passwords
+        shell: bash
+        run: |
+          {
+            printf 'HOOKSCOPE_POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+            printf 'HOOKSCOPE_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+          } >> "$GITHUB_ENV"
+      - name: Verify the PostgreSQL Compose stack
+        shell: bash
+        run: |
+          docker compose config --quiet
+          docker compose up --build --wait --wait-timeout 120
+          event_id=$(curl -fsS --max-time 10 -H 'Content-Type: application/json' \
+            --data '{"message":"compose smoke"}' http://127.0.0.1:8000/hooks/generic | \
+            python -c 'import json, sys; print(int(json.load(sys.stdin)["id"]))')
+          docker compose up --force-recreate --wait --wait-timeout 120
+          curl -fsS --max-time 10 -H "Authorization: Bearer ${HOOKSCOPE_ADMIN_PASSWORD}" \
+            "http://127.0.0.1:8000/api/events/$event_id" | \
+            python -c 'import json, sys; assert json.loads(json.load(sys.stdin)["body"]) == {"message": "compose smoke"}'
+          docker compose exec -T postgres psql -U hookscope -d hookscope -Atc \
+            "SELECT count(*) FROM hookscope.events WHERE id = $event_id" | grep -Fx 1
+      - name: Remove the test stack and its volumes
+        if: always() && steps.compose-passwords.outcome == 'success'
+        run: docker compose down --volumes
 
   postgres-schema:
     runs-on: ubuntu-24.04

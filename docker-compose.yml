@@ -1,0 +1,44 @@
+services:
+  hookscope:
+    build:
+      context: .
+      args:
+        INSTALL_POSTGRES: "1"
+    environment:
+      HOOKSCOPE_DATABASE_URL: postgresql://hookscope@postgres:5432/hookscope
+      PGPASSWORD: ${HOOKSCOPE_POSTGRES_PASSWORD:?Set HOOKSCOPE_POSTGRES_PASSWORD}
+      HOOKSCOPE_ADMIN_PASSWORD: ${HOOKSCOPE_ADMIN_PASSWORD:?Set HOOKSCOPE_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:${HOOKSCOPE_HTTP_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          from urllib.request import urlopen;
+          urlopen('http://127.0.0.1:8000/readyz', timeout=3).close()
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 5s
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: hookscope
+      POSTGRES_USER: hookscope
+      POSTGRES_PASSWORD: ${HOOKSCOPE_POSTGRES_PASSWORD:?Set HOOKSCOPE_POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hookscope", "-d", "hookscope"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres-data:

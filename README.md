@@ -397,6 +397,34 @@ The app runs as a non-root user, listens on `$PORT` (default 8000) and trusts
 usually mounted owned by root, so the entrypoint (`deploy/entrypoint.sh`) hands the
 database directory to the `hookscope` user before dropping privileges.
 
+### Docker Compose with PostgreSQL
+
+For a local stack, create an `.env` file in the repository root. Replace both
+example values with different strong passwords. Keep the file private.
+
+```dotenv
+HOOKSCOPE_POSTGRES_PASSWORD=replace-with-a-database-password
+HOOKSCOPE_ADMIN_PASSWORD=replace-with-an-admin-password
+```
+
+Start the stack and wait for the writable database check:
+
+```bash
+docker compose up --build --wait
+curl -fsS http://127.0.0.1:8000/readyz
+```
+
+Open <http://127.0.0.1:8000/> and sign in with any username and the admin
+password. Set `HOOKSCOPE_HTTP_PORT` in `.env` to change the local port. Only
+HookScope publishes a port, bound to localhost. The Compose build includes the
+PostgreSQL driver. The plain Docker build above defaults to SQLite.
+
+`docker compose down` stops the stack and preserves the PostgreSQL data volume.
+`docker compose down --volumes` deletes that volume and all stored events and
+rules. PostgreSQL applies its initial password when the volume is first created.
+To change it on an existing volume, update the database role and the Compose
+setting together.
+
 ## Deploy
 
 ### Fly.io

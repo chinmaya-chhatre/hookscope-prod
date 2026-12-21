@@ -2,7 +2,9 @@ FROM python:3.12-slim
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+ARG INSTALL_POSTGRES=0
+RUN pip install --no-cache-dir -r requirements.txt \
+    && if [ "$INSTALL_POSTGRES" = "1" ]; then pip install --no-cache-dir 'psycopg[binary,pool]>=3.2,<4'; fi
 COPY hookscope ./hookscope
 COPY deploy/entrypoint.sh /usr/local/bin/hookscope-entrypoint
 
