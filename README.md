@@ -583,6 +583,15 @@ backends. ASGI hosts must enable lifespan events for PostgreSQL.
 ruff check . && pytest -q
 ```
 
+The storage contract runs against SQLite by default. CI also runs the same assertions
+against PostgreSQL 16. To run that check locally, install `hookscope[postgres]` and
+set `HOOKSCOPE_TEST_POSTGRES_URL` to a dedicated test server using a role that can
+create databases. The tests create and drop a separate database for each case.
+
+```bash
+python -m pytest -q tests/test_storage_contract.py -k postgres
+```
+
 ## License
 
 MIT

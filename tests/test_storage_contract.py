@@ -2,8 +2,11 @@
 
 import base64
 import json
+import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -14,13 +17,34 @@ from hookscope.store import EventStore
 TARGET = "https://example.test/tickets"
 
 
-def sqlite_storage(tmp_path: Path) -> Storage:
-    return EventStore(str(tmp_path / "events.db"))
+STORAGE_BACKENDS = ["sqlite"]
+if os.environ.get("HOOKSCOPE_TEST_POSTGRES_URL"):
+    STORAGE_BACKENDS.append("postgres")
 
 
-@pytest.fixture(params=[pytest.param(sqlite_storage, id="sqlite")])
-def storage(request: pytest.FixtureRequest, tmp_path: Path) -> Storage:
-    return request.param(tmp_path)
+@pytest.fixture(params=STORAGE_BACKENDS)
+def storage(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Storage]:
+    if request.param == "sqlite":
+        yield EventStore(str(tmp_path / "events.db"))
+        return
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from hookscope.postgres import PostgresStore, postgres_pool
+
+    # The store uses a fixed schema name, so each test needs its own database.
+    dsn = os.environ["HOOKSCOPE_TEST_POSTGRES_URL"]
+    database = f"hookscope_contract_{uuid4().hex}"
+    identifier = sql.Identifier(database)
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as conn:
+        conn.execute(sql.SQL("CREATE DATABASE {}").format(identifier))
+        try:
+            with postgres_pool(make_conninfo(dsn, dbname=database)) as pool:
+                yield PostgresStore(pool)
+        finally:
+            conn.execute(sql.SQL("DROP DATABASE {}").format(identifier))
 
 
 @pytest.fixture

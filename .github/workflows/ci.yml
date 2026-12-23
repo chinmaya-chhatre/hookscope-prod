@@ -107,3 +107,7 @@ jobs:
       - run: python -m pytest -q tests/postgres_schema_checks.py tests/postgres_delivery_checks.py
         env:
           HOOKSCOPE_TEST_POSTGRES_URL: postgresql://hookscope:hookscope-test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/hookscope
+      - name: Run the storage contract against PostgreSQL
+        run: python -m pytest -q tests/test_storage_contract.py -k postgres
+        env:
+          HOOKSCOPE_TEST_POSTGRES_URL: postgresql://hookscope:hookscope-test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/hookscope
