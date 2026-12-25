@@ -21,10 +21,11 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlencode
 
 from . import __version__
-from .config import ConfigError, Settings
+from .config import ConfigError, Settings, database_url_from_env
 from .logs import LOG_FORMATS, LOG_LEVELS
 from .providers import PROVIDERS
 from .rules import event_type
@@ -146,6 +147,13 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser = commands.add_parser("import", help="import NDJSON events into a local database")
     import_parser.add_argument("file", help="NDJSON file, or - for stdin")
     import_parser.add_argument("--db", required=True, help="destination SQLite database")
+    migrate_parser = commands.add_parser(
+        "migrate",
+        help="copy a stopped SQLite database to empty PostgreSQL storage",
+        description="Stop HookScope on both databases before copying. Set HOOKSCOPE_DATABASE_URL "
+        "to the destination. The source is opened read-only.",
+    )
+    migrate_parser.add_argument("--from-sqlite", type=Path, required=True, help="source SQLite database")
     return parser
 
 
@@ -504,6 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "purge": purge,
         "export": export_events,
         "import": import_events,
+        "migrate": migrate_database,
     }
     return handlers.get(args.command, serve)(args)
 
@@ -577,8 +586,6 @@ def export_events(args: argparse.Namespace, fetch: Callable = get_json) -> int:
 
 def import_events(args: argparse.Namespace) -> int:
     """Import local records atomically without replaying or forwarding them."""
-    from pathlib import Path
-
     from .ndjson import import_ndjson
 
     try:
@@ -588,4 +595,20 @@ def import_events(args: argparse.Namespace) -> int:
         print(f"hookscope: import failed: {error}", file=sys.stderr)
         return 2
     print(f"imported {count} events")
+    return 0
+
+
+def migrate_database(args: argparse.Namespace) -> int:
+    from .postgres import PostgresDependencyError
+    from .transfer import TransferError, migrate_sqlite
+
+    try:
+        database_url = database_url_from_env(os.environ)
+        if database_url is None:
+            raise ValueError("Set HOOKSCOPE_DATABASE_URL to the PostgreSQL destination")
+        counts = migrate_sqlite(args.from_sqlite, database_url)
+    except (TransferError, PostgresDependencyError, ValueError) as exc:
+        print(f"Migration failed: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(counts, sort_keys=True))
     return 0

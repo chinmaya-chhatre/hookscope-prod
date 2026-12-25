@@ -39,4 +39,30 @@ secret configuration.
 
 Schema upgrades run in a single transaction and concurrent starts share a
 database lock. Opening the pool fails if the database schema is from a newer
-release. The app and CLI still use SQLite for event storage.
+release. The app selects PostgreSQL when `HOOKSCOPE_DATABASE_URL` is set. Without it, the app uses SQLite.
+
+### Move an existing SQLite installation to PostgreSQL
+
+1. Stop HookScope processes and any other writers on both databases. Keep a
+   copy of the SQLite database and its WAL if present. Use the current HookScope
+   SQLite schema. For an older source, let this release upgrade a copy first,
+   then stop the process before migrating the copy.
+2. Provision a fresh PostgreSQL database, install `hookscope[postgres]`, and
+   set `HOOKSCOPE_DATABASE_URL` in the environment through your secret
+   configuration. The role must be able to initialize the schema and own
+   the target tables so it can restart their identity sequences.
+3. Run `hookscope migrate --from-sqlite /path/to/hookscope.db`. The command
+   reports counts for events, rules, rule history, deliveries and forwards.
+   It requires empty destination tables and reads the SQLite source without
+   modifying it. If the copy fails, the data and sequence changes roll back.
+   The initialized PostgreSQL schema can remain for another attempt.
+4. Set the same PostgreSQL URL for `hookscope serve`. Check readiness and
+   compare event and delivery counts before resuming traffic. Keep SQLite
+   offline as the pre-cutover snapshot.
+
+The copy preserves event IDs, duplicate links, captured bodies, rule order
+within transforms, delivery state, lease deadlines and forwarding history.
+The next generated IDs are above the SQLite high-water marks, including IDs
+of purged records. The migration itself sends no deliveries. When the
+destination starts, its workers handle pending jobs and expired leases under
+the normal at-least-once delivery rules.
