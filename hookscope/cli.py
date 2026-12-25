@@ -15,6 +15,7 @@ import argparse
 import base64
 import json
 import os
+import sqlite3
 import sys
 import time
 import urllib.error
@@ -154,6 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
         "to the destination. The source is opened read-only.",
     )
     migrate_parser.add_argument("--from-sqlite", type=Path, required=True, help="source SQLite database")
+    backup_parser = commands.add_parser("backup", help="back up a running SQLite database")
+    backup_parser.add_argument("--from-sqlite", type=Path, required=True, help="source SQLite database")
+    backup_parser.add_argument("--to", type=Path, required=True, help="new backup file")
     return parser
 
 
@@ -513,6 +517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "export": export_events,
         "import": import_events,
         "migrate": migrate_database,
+        "backup": backup_database,
     }
     return handlers.get(args.command, serve)(args)
 
@@ -611,4 +616,16 @@ def migrate_database(args: argparse.Namespace) -> int:
         print(f"Migration failed: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(counts, sort_keys=True))
+    return 0
+
+
+def backup_database(args: argparse.Namespace) -> int:
+    from .backup import backup_sqlite
+
+    try:
+        backup_sqlite(args.from_sqlite, args.to)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"hookscope: backup failed: {exc}", file=sys.stderr)
+        return 2
+    print(f"Backed up SQLite database to {args.to}")
     return 0

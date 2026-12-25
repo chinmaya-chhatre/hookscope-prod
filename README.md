@@ -552,6 +552,12 @@ provider ──POST /hooks/{source}──▶ FastAPI ──▶ signatures.verify
 
 The [durable forwarding decision](docs/durable-delivery.md) describes how forwarding works today and how a persistent queue would recover work after a process exit.
 
+### Backup and restore
+
+Run `hookscope backup --from-sqlite hookscope.db --to hookscope-backup.db` to take a
+SQLite snapshot while HookScope is running. See the [backup and restore guide](docs/backup-restore.md)
+for recovery steps and PostgreSQL backup commands.
+
 ### PostgreSQL persistence
 
 The optional `hookscope[postgres]` extra provides a PostgreSQL pool and a `PostgresStore`
