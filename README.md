@@ -583,6 +583,9 @@ configuration syntax. Existing SQLite data stays in its file when the server swi
 backends. ASGI hosts must enable lifespan events for PostgreSQL.
 
 
+See the [storage performance comparison](docs/storage-performance.md) for measured
+SQLite and PostgreSQL read latency and write throughput with 200,000 events.
+
 ## Running tests
 
 ```bash
