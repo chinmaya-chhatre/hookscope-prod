@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Self, cast
 
+from .api_tokens import api_token_digest, new_api_token
 from .storage import (
     DeadLetterRecord,
     DeliveryExpiryReason,
@@ -116,6 +117,16 @@ _MIGRATIONS = (
         "ALTER COLUMN before_definition TYPE json USING before_definition::json, "
         "ALTER COLUMN after_definition TYPE json USING after_definition::json",
         "ALTER TABLE hookscope.deliveries ALTER COLUMN rule_definition TYPE json USING rule_definition::json",
+    ),
+    (
+        """
+        CREATE TABLE hookscope.api_tokens (
+            token_id text PRIMARY KEY,
+            token_digest text NOT NULL UNIQUE,
+            created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            revoked_at timestamptz
+        )
+        """,
     ),
 )
 
@@ -283,6 +294,31 @@ class PostgresStore:
     def _stored_rule(conn: Connection[DictRow], name: str) -> RuleDefinition | None:
         row = conn.execute("SELECT definition FROM hookscope.rules WHERE name = %s", (name,)).fetchone()
         return row["definition"] if row else None
+
+    def create_api_token(self) -> tuple[str, str]:
+        token_id, token = new_api_token()
+        with self._connection() as conn:
+            conn.execute(
+                "INSERT INTO hookscope.api_tokens (token_id, token_digest) VALUES (%s, %s)",
+                (token_id, api_token_digest(token)),
+            )
+        return token_id, token
+
+    def active_api_token_id(self, token: str) -> str | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT token_id FROM hookscope.api_tokens WHERE token_digest = %s AND revoked_at IS NULL",
+                (api_token_digest(token),),
+            ).fetchone()
+        return row["token_id"] if row else None
+
+    def revoke_api_token(self, token_id: str) -> bool:
+        with self._connection() as conn:
+            return conn.execute(
+                "UPDATE hookscope.api_tokens SET revoked_at = CURRENT_TIMESTAMP "
+                "WHERE token_id = %s AND revoked_at IS NULL",
+                (token_id,),
+            ).rowcount == 1
 
     def save_rule(
         self, definition: RuleDefinition, *, overwrite: bool = True, actor: str = "programmatic"

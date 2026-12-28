@@ -70,6 +70,18 @@ class Storage(Protocol):
     before updating a delivery or recording its attempt.
     """
 
+    def create_api_token(self) -> tuple[str, str]:
+        """Return the token ID and its one-time plaintext credential."""
+        ...
+
+    def active_api_token_id(self, token: str) -> str | None:
+        """Resolve an active credential. Return None for unknown or revoked credentials."""
+        ...
+
+    def revoke_api_token(self, token_id: str) -> bool:
+        """Revoke an active token by ID and report whether its state changed."""
+        ...
+
     def save_rule(
         self, definition: RuleDefinition, *, overwrite: bool = True, actor: str = "programmatic"
     ) -> bool: ...

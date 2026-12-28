@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -20,7 +21,7 @@ def test_concurrent_startup_records_baseline_once(tmp_path):
     event_id = first.add("generic", {}, "{}", "no_secret", "")
     assert second.get(event_id)["body"] == "{}"
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
+        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(1,), (2,)]
 
 
 def test_failed_migration_rolls_back_schema_data_and_version(tmp_path, monkeypatch):
@@ -57,3 +58,20 @@ def test_newer_schema_is_rejected(tmp_path):
 
     with pytest.raises(RuntimeError, match=f"SQLite schema version {newer} is newer"):
         EventStore(path)
+
+
+def test_upgrade_from_version_one_adds_hashed_token_storage(tmp_path, monkeypatch):
+    path = str(tmp_path / "events.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:1])
+        event_id = EventStore(path).add("generic", {}, "existing", "no_secret", "")
+
+    store = EventStore(path)
+    assert store.get(event_id)["body"] == "existing"
+    token_id, token = store.create_api_token()
+
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute(
+            "SELECT token_id, token_digest, revoked_at FROM api_tokens"
+        ).fetchone() == (token_id, hashlib.sha256(token.encode()).hexdigest(), None)
+    assert EventStore(path).active_api_token_id(token) == token_id

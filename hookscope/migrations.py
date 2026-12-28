@@ -123,8 +123,21 @@ def _upgrade_to_version_1(conn: sqlite3.Connection) -> None:
     )
 
 
+def _upgrade_to_version_2(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS api_tokens (
+            token_id TEXT PRIMARY KEY NOT NULL,
+            token_digest TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            revoked_at TEXT
+        )
+        """
+    )
+
+
 # Append future upgrades in version order. The tuple index plus one is the version.
-MIGRATIONS = (_upgrade_to_version_1,)
+MIGRATIONS = (_upgrade_to_version_1, _upgrade_to_version_2)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

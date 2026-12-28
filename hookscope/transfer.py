@@ -55,7 +55,8 @@ _TABLES = {
         "attempt",
     ),
 }
-_TIMESTAMPS = {"received_at", "changed_at", "forwarded_at"}
+_API_TOKEN_COLUMNS = ("token_id", "token_digest", "created_at", "revoked_at")
+_TIMESTAMPS = {"received_at", "changed_at", "forwarded_at", "created_at", "revoked_at"}
 _JSONB = {"headers", "diagnosis"}
 _JSON = {"definition", "before_definition", "after_definition", "rule_definition"}
 
@@ -103,23 +104,28 @@ def migrate_sqlite(path: Path, database_url: str) -> dict[str, int]:
             version_table = source.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
             ).fetchone()
-            if not version_table or source.execute("SELECT MAX(version) FROM schema_version").fetchone()[
-                0
-            ] != len(MIGRATIONS):
-                raise TransferError("Source must use the current HookScope SQLite schema")
+            version = (
+                source.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+                if version_table
+                else None
+            )
+            if version not in (1, len(MIGRATIONS)):
+                raise TransferError("Source must use a supported HookScope SQLite schema")
+            source_tables = {**_TABLES, "api_tokens": _API_TOKEN_COLUMNS} if version >= 2 else _TABLES
             with postgres_pool(database_url) as pool, pool.connection() as destination:
                 destination.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 destination.execute("SET LOCAL lock_timeout = '5s'")
-                tables = ", ".join(f"hookscope.{table}" for table in _TABLES)
+                destination_tables = (*_TABLES, "api_tokens")
+                tables = ", ".join(f"hookscope.{table}" for table in destination_tables)
                 destination.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE")
                 if any(
                     destination.execute(f"SELECT 1 FROM hookscope.{table} LIMIT 1").fetchone()
-                    for table in _TABLES
+                    for table in destination_tables
                 ):
                     raise TransferError("Destination HookScope tables must be empty")
 
                 counts = {}
-                for table, columns in _TABLES.items():
+                for table, columns in source_tables.items():
                     fields = ", ".join(columns)
                     count = 0
                     with destination.cursor().copy(f"COPY hookscope.{table} ({fields}) FROM STDIN") as copy:

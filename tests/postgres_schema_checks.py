@@ -12,7 +12,7 @@ import hookscope.postgres as postgres
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule
 
-VERSIONS = [(1,), (2,), (3,), (4,)]
+VERSIONS = [(1,), (2,), (3,), (4,), (5,)]
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def test_concurrent_bootstrap_and_reopen(dsn):
         ).fetchall()
         assert {name for (name,) in tables} == {
             "schema_version",
+            "api_tokens",
             "events",
             "rules",
             "rule_changes",
@@ -79,14 +80,15 @@ def test_failed_upgrade_rolls_back_and_closes_pool(dsn, monkeypatch):
 
 
 def test_refuses_schema_from_newer_release(dsn):
+    newer = VERSIONS[-1][0] + 1
     with postgres.postgres_pool(dsn) as pool, pool.connection() as conn:
-        conn.execute("INSERT INTO hookscope.schema_version VALUES (5)")
+        conn.execute("INSERT INTO hookscope.schema_version VALUES (%s)", (newer,))
     try:
         with pytest.raises(RuntimeError, match="schema is newer"), postgres.postgres_pool(dsn):
             pytest.fail("Pool opened with a newer schema")
     finally:
         with psycopg.connect(dsn) as conn:
-            conn.execute("DELETE FROM hookscope.schema_version WHERE version = 5")
+            conn.execute("DELETE FROM hookscope.schema_version WHERE version = %s", (newer,))
 
 
 def test_application_selects_postgres_and_reloads_persisted_data(dsn, monkeypatch, tmp_path):

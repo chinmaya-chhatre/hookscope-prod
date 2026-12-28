@@ -285,3 +285,21 @@ def test_dead_letter_resend_preserves_attempt_numbers(storage: Storage, rule: Ru
     )
     assert [attempt["attempt"] for attempt in storage.list_forwards(event_id)] == [1, 2]
     assert storage.dead_letter_candidates() == []
+
+
+def test_api_token_creation_lookup_and_revocation(storage: Storage):
+    token_id, token = storage.create_api_token()
+    other_id, other_token = storage.create_api_token()
+
+    assert token_id != other_id
+    assert token != other_token
+    assert storage.active_api_token_id(token) == token_id
+    assert storage.active_api_token_id(other_token) == other_id
+    assert storage.active_api_token_id(token_id) is None
+    assert storage.active_api_token_id(token + "-invalid") is None
+
+    assert storage.revoke_api_token(token) is False
+    assert storage.revoke_api_token(token_id) is True
+    assert storage.revoke_api_token(token_id) is False
+    assert storage.active_api_token_id(token) is None
+    assert storage.active_api_token_id(other_token) == other_id

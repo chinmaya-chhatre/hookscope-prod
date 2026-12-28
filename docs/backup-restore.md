@@ -18,8 +18,9 @@ Use distinct filenames for successive backups. If continuous writes prevent the
 copy from finishing, pause ingestion and retry.
 
 The snapshot contains captured payloads, stored forwarding rules, delivery history,
-and queued work. Limit access and keep a copy outside the server's storage. Save
-configuration, environment secrets, and file-based rules separately.
+queued work, and API token digests and revocation records. Limit access and keep a copy
+outside the server's storage. Save configuration, environment secrets, and file-based
+rules separately.
 
 To restore:
 
@@ -53,3 +54,13 @@ pg_restore --exit-on-error --single-transaction --dbname=hookscope_restore hooks
 Point `HOOKSCOPE_DATABASE_URL` at the restored database after checking its ownership
 and service account permissions. Apply the same configuration and queued delivery
 checks as for SQLite. Back up database roles separately if recovery depends on them.
+
+## API token records
+
+Both database backends store only the digest of each generated API token. The
+storage interface returns the plaintext credential once when creating a token.
+Keep that credential in a secret store and use its separate ID to revoke it.
+
+Restoring a snapshot taken before a revocation restores the token's active record.
+Reapply revocations made after the backup. SQLite-to-PostgreSQL migration preserves
+token digests and revocation records when the source contains them.
