@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
-from .api_tokens import api_token_digest, new_api_token
+from .api_tokens import ApiToken, api_token_digest, new_api_token
 from .migrations import migrate
 from .storage import (
     DeadLetterRecord,
@@ -79,22 +79,27 @@ class EventStore:
         finally:
             conn.close()
 
-    def create_api_token(self) -> tuple[str, str]:
+    def create_api_token(self, *, scope: str = "read") -> tuple[str, str]:
         token_id, token = new_api_token()
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO api_tokens (token_id, token_digest) VALUES (?, ?)",
-                (token_id, api_token_digest(token)),
+                "INSERT INTO api_tokens (token_id, token_digest, scope) VALUES (?, ?, ?)",
+                (token_id, api_token_digest(token), scope),
             )
         return token_id, token
 
     def active_api_token_id(self, token: str) -> str | None:
+        active = self.active_api_token(token)
+        return active.token_id if active else None
+
+    def active_api_token(self, token: str) -> ApiToken | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT token_id FROM api_tokens WHERE token_digest = ? AND revoked_at IS NULL",
+                "SELECT token_id, scope FROM api_tokens "
+                "WHERE token_digest = ? AND revoked_at IS NULL",
                 (api_token_digest(token),),
             ).fetchone()
-        return row["token_id"] if row else None
+        return ApiToken(row["token_id"], row["scope"]) if row else None
 
     def revoke_api_token(self, token_id: str) -> bool:
         with self._connect() as conn:

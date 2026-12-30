@@ -514,6 +514,14 @@ are authenticated by their signatures) and so do `/healthz` and `/readyz` (load 
 - Scripts can send `Authorization: Bearer <password>` or `curl -u anyone:<password>`.
 - Comparison is constant-time; unauthenticated requests get `401` with a `WWW-Authenticate`
   challenge. Use a long random password and serve over HTTPS (Fly.io and Render do).
+- API tokens created with the storage API can be sent as `Authorization: Bearer <token>`.
+  `read` allows event inspection, provider listing and metrics. `replay` adds replay and resend.
+  `admin` adds purge, provider testing, rule configuration and previews. These scopes are
+  cumulative and apply to the API. The dashboard and API documentation use the password when
+  protection is enabled. Existing API tokens upgrade to `read`.
+- Unknown or revoked API tokens receive `401`. A valid token without the required scope
+  receives `403`. Keep password protection enabled on network deployments to require
+  credentials for protected routes.
 - Webhook secrets (`HOOKSCOPE_SECRET_*`) are separate: they only verify provider signatures.
 - Credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`) on incoming
   webhooks are stored as `[redacted]` and never replayed or forwarded, so a token a sender

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Literal, Protocol, TypedDict, runtime_checkable
 
+from .api_tokens import ApiToken
+
 RuleDefinition = dict[str, object]
 ResendResult = int | Literal["event_not_found", "forward_not_found", "delivery_in_progress"]
 DeliveryExpiryReason = Literal["invalid_rule_snapshot", "max_age_exceeded"]
@@ -70,12 +72,16 @@ class Storage(Protocol):
     before updating a delivery or recording its attempt.
     """
 
-    def create_api_token(self) -> tuple[str, str]:
+    def create_api_token(self, *, scope: str = "read") -> tuple[str, str]:
         """Return the token ID and its one-time plaintext credential."""
         ...
 
     def active_api_token_id(self, token: str) -> str | None:
         """Resolve an active credential. Return None for unknown or revoked credentials."""
+        ...
+
+    def active_api_token(self, token: str) -> ApiToken | None:
+        """Resolve the ID and scope of an active credential."""
         ...
 
     def revoke_api_token(self, token_id: str) -> bool:

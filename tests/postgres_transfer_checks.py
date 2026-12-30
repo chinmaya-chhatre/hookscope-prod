@@ -72,7 +72,7 @@ def source(tmp_path):
 
 def test_migrate_preserves_records_and_identity_high_water(source, destination, capsys):
     sqlite_store = EventStore(str(source))
-    active_id, active = sqlite_store.create_api_token()
+    active_id, active = sqlite_store.create_api_token(scope="replay")
     revoked_id, revoked = sqlite_store.create_api_token()
     assert sqlite_store.revoke_api_token(revoked_id)
     original = source.read_bytes()
@@ -89,6 +89,7 @@ def test_migrate_preserves_records_and_identity_high_water(source, destination, 
     with postgres_pool(destination) as pool:
         store = PostgresStore(pool)
         assert store.active_api_token_id(active) == active_id
+        assert store.active_api_token(active).scope == "replay"
         assert store.active_api_token_id(revoked) is None
         assert store.revoke_api_token(revoked_id) is False
         record = store.get(7)
@@ -132,9 +133,22 @@ def test_migrate_rolls_back_after_later_table_fails(source, destination, capsys)
 def test_migrate_accepts_sqlite_version_one_without_tokens(source, destination, capsys):
     with closing(sqlite3.connect(source)) as conn, conn:
         conn.execute("DROP TABLE api_tokens")
-        conn.execute("DELETE FROM schema_version WHERE version = 2")
+        conn.execute("DELETE FROM schema_version WHERE version > 1")
 
     assert main(["migrate", "--from-sqlite", str(source)]) == 0
     assert json.loads(capsys.readouterr().out)["events"] == 2
     with postgres_pool(destination) as pool, pool.connection() as conn:
         assert conn.execute("SELECT count(*) FROM hookscope.api_tokens").fetchone() == (0,)
+
+
+def test_migrate_accepts_sqlite_version_two_and_defaults_to_read(source, destination, capsys):
+    token_id, token = EventStore(str(source)).create_api_token()
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("ALTER TABLE api_tokens DROP COLUMN scope")
+        conn.execute("DELETE FROM schema_version WHERE version > 2")
+
+    assert main(["migrate", "--from-sqlite", str(source)]) == 0
+    assert json.loads(capsys.readouterr().out)["api_tokens"] == 1
+    with postgres_pool(destination) as pool:
+        active = PostgresStore(pool).active_api_token(token)
+        assert (active.token_id, active.scope) == (token_id, "read")

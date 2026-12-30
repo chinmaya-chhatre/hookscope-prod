@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Self, cast
 
-from .api_tokens import api_token_digest, new_api_token
+from .api_tokens import ApiToken, api_token_digest, new_api_token
 from .storage import (
     DeadLetterRecord,
     DeliveryExpiryReason,
@@ -127,6 +127,10 @@ _MIGRATIONS = (
             revoked_at timestamptz
         )
         """,
+    ),
+    (
+        "ALTER TABLE hookscope.api_tokens ADD COLUMN scope text NOT NULL DEFAULT 'read' "
+        "CHECK (scope IN ('read', 'replay', 'admin'))",
     ),
 )
 
@@ -295,22 +299,27 @@ class PostgresStore:
         row = conn.execute("SELECT definition FROM hookscope.rules WHERE name = %s", (name,)).fetchone()
         return row["definition"] if row else None
 
-    def create_api_token(self) -> tuple[str, str]:
+    def create_api_token(self, *, scope: str = "read") -> tuple[str, str]:
         token_id, token = new_api_token()
         with self._connection() as conn:
             conn.execute(
-                "INSERT INTO hookscope.api_tokens (token_id, token_digest) VALUES (%s, %s)",
-                (token_id, api_token_digest(token)),
+                "INSERT INTO hookscope.api_tokens (token_id, token_digest, scope) VALUES (%s, %s, %s)",
+                (token_id, api_token_digest(token), scope),
             )
         return token_id, token
 
     def active_api_token_id(self, token: str) -> str | None:
+        active = self.active_api_token(token)
+        return active.token_id if active else None
+
+    def active_api_token(self, token: str) -> ApiToken | None:
         with self._connection() as conn:
             row = conn.execute(
-                "SELECT token_id FROM hookscope.api_tokens WHERE token_digest = %s AND revoked_at IS NULL",
+                "SELECT token_id, scope FROM hookscope.api_tokens "
+                "WHERE token_digest = %s AND revoked_at IS NULL",
                 (api_token_digest(token),),
             ).fetchone()
-        return row["token_id"] if row else None
+        return ApiToken(row["token_id"], row["scope"]) if row else None
 
     def revoke_api_token(self, token_id: str) -> bool:
         with self._connection() as conn:

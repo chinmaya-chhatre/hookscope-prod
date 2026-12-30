@@ -109,9 +109,12 @@ def migrate_sqlite(path: Path, database_url: str) -> dict[str, int]:
                 if version_table
                 else None
             )
-            if version not in (1, len(MIGRATIONS)):
+            if version not in range(1, len(MIGRATIONS) + 1):
                 raise TransferError("Source must use a supported HookScope SQLite schema")
-            source_tables = {**_TABLES, "api_tokens": _API_TOKEN_COLUMNS} if version >= 2 else _TABLES
+            source_tables = _TABLES.copy()
+            if version >= 2:
+                token_columns = (*_API_TOKEN_COLUMNS, "scope") if version >= 3 else _API_TOKEN_COLUMNS
+                source_tables["api_tokens"] = token_columns
             with postgres_pool(database_url) as pool, pool.connection() as destination:
                 destination.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 destination.execute("SET LOCAL lock_timeout = '5s'")

@@ -21,7 +21,7 @@ def test_concurrent_startup_records_baseline_once(tmp_path):
     event_id = first.add("generic", {}, "{}", "no_secret", "")
     assert second.get(event_id)["body"] == "{}"
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(1,), (2,)]
+        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(1,), (2,), (3,)]
 
 
 def test_failed_migration_rolls_back_schema_data_and_version(tmp_path, monkeypatch):
@@ -75,3 +75,22 @@ def test_upgrade_from_version_one_adds_hashed_token_storage(tmp_path, monkeypatc
             "SELECT token_id, token_digest, revoked_at FROM api_tokens"
         ).fetchone() == (token_id, hashlib.sha256(token.encode()).hexdigest(), None)
     assert EventStore(path).active_api_token_id(token) == token_id
+
+
+def test_upgrade_from_version_two_assigns_read_scope(tmp_path, monkeypatch):
+    path = str(tmp_path / "events.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:2])
+        EventStore(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO api_tokens (token_id, token_digest, revoked_at) VALUES (?, ?, ?)",
+            [
+                ("active", hashlib.sha256(b"hs_existing").hexdigest(), None),
+                ("revoked", hashlib.sha256(b"hs_revoked").hexdigest(), "2025-01-01"),
+            ],
+        )
+
+    store = EventStore(path)
+    assert store.active_api_token("hs_existing").scope == "read"
+    assert store.active_api_token("hs_revoked") is None

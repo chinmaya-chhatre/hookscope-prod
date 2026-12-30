@@ -20,8 +20,10 @@ import httpx
 from fastapi import BackgroundTasks, Body, FastAPI, Query, Request
 from fastapi import Path as PathParam
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import Match
 
 from . import __version__, auth, errors, logs, metrics, request_id
 from .circuit import CircuitBreaker
@@ -424,25 +426,48 @@ def create_app(
     )
 
     password = settings.admin_password if admin_password is None else admin_password or None
-    if password:
 
-        @app.middleware("http")
-        async def require_password(request: Request, call_next):
-            if auth.is_public(request.url.path) or auth.is_authorized(
-                request.headers.get("authorization"), password
-            ):
+    @app.middleware("http")
+    async def authenticate(request: Request, call_next):
+        if auth.is_public(request.url.path):
+            return await call_next(request)
+
+        authorization = request.headers.get("authorization")
+        if password and auth.is_authorized(authorization, password):
+            return await call_next(request)
+
+        token = auth.api_token_from_header(authorization)
+        if token is not None:
+            active = await run_in_threadpool(store.active_api_token, token)
+            if active is not None:
+                # Match the router's order and method. Unclassified routes never grant token access.
+                required = None
+                for route in app.router.routes:
+                    match, _ = route.matches(request.scope)
+                    if match == Match.FULL:
+                        if isinstance(route, APIRoute):
+                            required = (route.openapi_extra or {}).get(auth.SCOPE_EXTENSION)
+                        break
+                if not auth.scope_allows(active.scope, required):
+                    return errors.error_response(
+                        request, 403, "insufficient_scope", "API token does not allow this operation"
+                    )
+                request.state.api_token_id = active.token_id
                 return await call_next(request)
-            return errors.error_response(
-                request,
-                401,
-                "authentication_required",
-                "authentication required",
-                headers={"WWW-Authenticate": 'Basic realm="HookScope", charset="UTF-8"'},
-            )
+        elif not password:
+            return await call_next(request)
+
+        return errors.error_response(
+            request,
+            401,
+            "authentication_required",
+            "authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="HookScope", charset="UTF-8"'},
+        )
 
     @app.middleware("http")
     async def assign_request_id(request: Request, call_next):
-        # Registered after the password check, so it wraps it: even a 401 carries the id.
+        # Registered after authentication, so it wraps it: even a 401 carries the id.
         rid = request_id.accept_or_generate(request.headers.get(request_id.HEADER))
         request.state.request_id = rid
         token = logs.current_request_id.set(rid)
@@ -603,6 +628,7 @@ def create_app(
 
     @app.get(
         "/api/providers",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["webhooks"],
         summary="List supported providers",
         response_model=list[ProviderOut],
@@ -624,6 +650,7 @@ def create_app(
 
     @app.post(
         "/api/providers/{name}/test",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["webhooks"],
         summary="Send a signed test event",
         status_code=202,
@@ -654,6 +681,7 @@ def create_app(
 
     @app.get(
         "/metrics",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["system"],
         summary="Prometheus metrics",
     )
@@ -670,6 +698,7 @@ def create_app(
 
     @app.get(
         "/api/events",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["events"],
         summary="List and search events",
         response_model=list[EventOut],
@@ -717,6 +746,7 @@ def create_app(
 
     @app.get(
         "/api/events/{event_id}",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["events"],
         summary="Get one event",
         response_model=EventOut,
@@ -730,6 +760,7 @@ def create_app(
 
     @app.get(
         "/api/events/{event_id}/curl",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["events"],
         summary="Rebuild an event as a curl command",
         response_model=CurlOut,
@@ -747,6 +778,7 @@ def create_app(
 
     @app.get(
         "/api/events/{event_id}/forwards",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["forwarding"],
         summary="List an event's forward attempts",
         response_model=list[ForwardOut],
@@ -759,6 +791,7 @@ def create_app(
 
     @app.get(
         "/api/dead-letters",
+        openapi_extra={auth.SCOPE_EXTENSION: "read"},
         tags=["forwarding"],
         summary="List dead letters",
         response_model=list[DeadLetterOut],
@@ -769,6 +802,7 @@ def create_app(
 
     @app.post(
         "/api/events/{event_id}/forwards/{rule_name}/resend",
+        openapi_extra={auth.SCOPE_EXTENSION: "replay"},
         tags=["forwarding"],
         summary="Queue a re-send of a forward",
         status_code=202,
@@ -798,6 +832,7 @@ def create_app(
 
     @app.get(
         "/api/rules",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="List forwarding rules",
         response_model=list[RuleOut],
@@ -808,6 +843,7 @@ def create_app(
 
     @app.get(
         "/api/rules/export",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Export effective forwarding rules as JSON",
         response_model=RuleTransferOut,
@@ -824,7 +860,7 @@ def create_app(
         response_model=RuleTransferOut,
         status_code=201,
         responses=error_responses(409, 413, 422),
-        openapi_extra={"requestBody": {
+        openapi_extra={auth.SCOPE_EXTENSION: "admin", "requestBody": {
             "required": True,
             "content": {"application/json": {"schema": {
                 "type": "object", "required": ["rules"], "additionalProperties": False,
@@ -881,6 +917,7 @@ def create_app(
 
     @app.post(
         "/api/rules",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Create a stored forwarding rule",
         status_code=201,
@@ -908,6 +945,9 @@ def create_app(
             return rule.to_dict()
 
     def rule_actor(request: Request) -> str:
+        token_id = getattr(request.state, "api_token_id", None)
+        if token_id is not None:
+            return f"api_token:{token_id}"
         # Basic usernames are not identities: any username authenticates today.
         if not password:
             return "anonymous"
@@ -916,6 +956,7 @@ def create_app(
 
     @app.get(
         "/api/rule-history",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="List committed rule changes",
         response_model=list[RuleChangeOut],
@@ -948,6 +989,7 @@ def create_app(
 
     @app.put(
         "/api/rules/{name:path}",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Replace a stored forwarding rule",
         response_model=RuleOut,
@@ -975,6 +1017,7 @@ def create_app(
 
     @app.delete(
         "/api/rules/{name:path}",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Delete a stored forwarding rule",
         response_model=RuleDeleteOut,
@@ -991,6 +1034,7 @@ def create_app(
 
     @app.post(
         "/api/rule-validation",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Validate a rule without saving or sending",
         response_model=RuleOut,
@@ -1019,6 +1063,7 @@ def create_app(
 
     @app.post(
         "/api/purge",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["events"],
         summary="Delete events now",
         response_model=PurgeOut,
@@ -1044,6 +1089,7 @@ def create_app(
 
     @app.post(
         "/api/events/{event_id}/replay",
+        openapi_extra={auth.SCOPE_EXTENSION: "replay"},
         tags=["forwarding"],
         summary="Replay an event to a URL",
         responses={
@@ -1065,6 +1111,7 @@ def create_app(
 
     @app.post(
         "/api/events/{event_id}/transform-preview",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Preview a transform",
         response_model=TransformPreviewOut,
@@ -1106,6 +1153,7 @@ def create_app(
 
     @app.post(
         "/api/events/{event_id}/rule-preview",
+        openapi_extra={auth.SCOPE_EXTENSION: "admin"},
         tags=["forwarding"],
         summary="Inspect a rule's prepared request without sending",
         response_model=RulePreviewOut,

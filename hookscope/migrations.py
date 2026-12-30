@@ -136,8 +136,18 @@ def _upgrade_to_version_2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _upgrade_to_version_3(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(api_tokens)")}
+    if "scope" in columns:
+        return
+    conn.execute(
+        "ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read' "
+        "CHECK (scope IN ('read', 'replay', 'admin'))"
+    )
+
+
 # Append future upgrades in version order. The tuple index plus one is the version.
-MIGRATIONS = (_upgrade_to_version_1, _upgrade_to_version_2)
+MIGRATIONS = (_upgrade_to_version_1, _upgrade_to_version_2, _upgrade_to_version_3)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

@@ -12,7 +12,7 @@ import hookscope.postgres as postgres
 from hookscope.main import create_app
 from hookscope.rules import ForwardRule
 
-VERSIONS = [(1,), (2,), (3,), (4,), (5,)]
+VERSIONS = [(1,), (2,), (3,), (4,), (5,), (6,)]
 
 
 @pytest.fixture

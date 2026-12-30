@@ -9,7 +9,7 @@ the API can replay events to arbitrary URLs and delete stored data.
 Credentials are HTTP Basic (any username, the password above), so browsers show a login
 prompt and the dashboard's own requests carry them, or ``Authorization: Bearer <password>``
 for scripts. Responses to unauthenticated requests are 401 with a ``WWW-Authenticate``
-challenge.
+challenge. Scoped bearer tokens can authenticate API requests.
 """
 
 from __future__ import annotations
@@ -21,6 +21,18 @@ from collections.abc import Mapping
 
 PUBLIC_PREFIXES = ("/hooks/",)
 PUBLIC_PATHS = frozenset({"/healthz", "/readyz"})
+SCOPE_LEVELS = {"read": 1, "replay": 2, "admin": 3}
+SCOPE_EXTENSION = "x-hookscope-scope"
+
+
+def api_token_from_header(authorization: str | None) -> str | None:
+    scheme, _, value = (authorization or "").partition(" ")
+    value = value.strip()
+    return value if scheme.lower() == "bearer" and value.startswith("hs_") else None
+
+
+def scope_allows(scope: str, required: str | None) -> bool:
+    return required in SCOPE_LEVELS and SCOPE_LEVELS.get(scope, 0) >= SCOPE_LEVELS[required]
 
 
 def password_from_env(env: Mapping[str, str]) -> str | None:

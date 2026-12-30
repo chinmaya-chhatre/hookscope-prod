@@ -2,7 +2,14 @@
 
 import hashlib
 import secrets
+from dataclasses import dataclass
 from uuid import uuid4
+
+
+@dataclass(frozen=True)
+class ApiToken:
+    token_id: str
+    scope: str
 
 
 def new_api_token() -> tuple[str, str]:

@@ -141,3 +141,55 @@ def test_api_docs_need_the_password(client, path):
     assert client.get(path).status_code == 401
     assert client.get(path, headers=_basic("me", "wrong")).status_code == 401
     assert client.get(path, headers=_basic("me", PASSWORD)).status_code == 200
+
+
+def _bearer(value: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {value}"}
+
+
+@pytest.mark.parametrize(
+    ("scope", "replay_status", "purge_status"),
+    [("read", 403, 403), ("replay", 200, 403), ("admin", 200, 200)],
+)
+def test_api_token_scope_controls_replay_and_purge(tmp_path, scope, replay_status, purge_status):
+    store = EventStore(str(tmp_path / "scopes.db"))
+    event_id = store.add("generic", {}, "{}", "valid", "")
+    _, token = store.create_api_token(scope=scope)
+    recorder = Recorder()
+    with httpx.Client(transport=httpx.MockTransport(recorder)) as outbound:
+        app = create_app(store=store, secrets={}, admin_password=PASSWORD, http_client=outbound)
+        with TestClient(app, headers=_bearer(token)) as client:
+            assert client.get(f"/api/events/{event_id}").status_code == 200
+            assert client.get("/metrics").status_code == 200
+            assert client.get("/api/rules").status_code == (200 if scope == "admin" else 403)
+            assert client.get("/").status_code == 403
+            assert client.get("/openapi.json").status_code == 403
+            replay = client.post(
+                f"/api/events/{event_id}/replay", json={"target_url": "https://example.test/target"}
+            )
+            assert replay.status_code == replay_status
+            assert len(recorder.requests) == (1 if replay_status == 200 else 0)
+            resend = client.post(f"/api/events/{event_id}/forwards/missing/resend")
+            assert resend.status_code == (403 if scope == "read" else 404)
+            purge = client.post("/api/purge", json={"keep_last": 0})
+            assert purge.status_code == purge_status
+            assert store.count() == (0 if purge_status == 200 else 1)
+
+
+@pytest.mark.parametrize("password", ["", PASSWORD])
+def test_unknown_and_revoked_api_tokens_do_not_fall_back(tmp_path, password):
+    store = EventStore(str(tmp_path / "revoked.db"))
+    token_id, token = store.create_api_token()
+    with TestClient(create_app(store=store, secrets={}, admin_password=password)) as client:
+        assert client.get("/api/events", headers=_bearer(token)).status_code == 200
+        assert client.get("/api/events", headers=_bearer("hs_unknown")).status_code == 401
+        assert store.revoke_api_token(token_id)
+        assert client.get("/api/events", headers=_bearer(token)).status_code == 401
+        assert client.get("/healthz", headers=_bearer(token)).status_code == 200
+
+
+def test_password_with_token_prefix_still_grants_admin_access(tmp_path):
+    store = EventStore(str(tmp_path / "prefix.db"))
+    password = "hs_admin_password"
+    with TestClient(create_app(store=store, secrets={}, admin_password=password)) as client:
+        assert client.get("/", headers=_bearer(password)).status_code == 200
