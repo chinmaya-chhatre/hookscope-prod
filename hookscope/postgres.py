@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Self, cast
 
-from .api_tokens import ApiToken, api_token_digest, new_api_token
+from .api_tokens import ApiToken, ApiTokenSummary, api_token_digest, new_api_token
 from .storage import (
     DeadLetterRecord,
     DeliveryExpiryReason,
@@ -320,6 +320,14 @@ class PostgresStore:
                 (api_token_digest(token),),
             ).fetchone()
         return ApiToken(row["token_id"], row["scope"]) if row else None
+
+    def list_api_tokens(self) -> list[ApiTokenSummary]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT token_id, scope, revoked_at IS NOT NULL AS revoked FROM hookscope.api_tokens "
+                "ORDER BY created_at, token_id"
+            ).fetchall()
+        return [ApiTokenSummary(row["token_id"], row["scope"], bool(row["revoked"])) for row in rows]
 
     def revoke_api_token(self, token_id: str) -> bool:
         with self._connection() as conn:

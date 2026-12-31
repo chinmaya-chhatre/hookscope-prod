@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
-from .api_tokens import ApiToken, api_token_digest, new_api_token
+from .api_tokens import ApiToken, ApiTokenSummary, api_token_digest, new_api_token
 from .migrations import migrate
 from .storage import (
     DeadLetterRecord,
@@ -100,6 +100,14 @@ class EventStore:
                 (api_token_digest(token),),
             ).fetchone()
         return ApiToken(row["token_id"], row["scope"]) if row else None
+
+    def list_api_tokens(self) -> list[ApiTokenSummary]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT token_id, scope, revoked_at IS NOT NULL AS revoked FROM api_tokens "
+                "ORDER BY created_at, token_id"
+            ).fetchall()
+        return [ApiTokenSummary(row["token_id"], row["scope"], bool(row["revoked"])) for row in rows]
 
     def revoke_api_token(self, token_id: str) -> bool:
         with self._connect() as conn:

@@ -12,6 +12,13 @@ class ApiToken:
     scope: str
 
 
+@dataclass(frozen=True)
+class ApiTokenSummary:
+    token_id: str
+    scope: str
+    revoked: bool
+
+
 def new_api_token() -> tuple[str, str]:
     return uuid4().hex, "hs_" + secrets.token_urlsafe(32)
 

@@ -21,16 +21,25 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 
 from . import __version__
-from .config import ConfigError, Settings, database_url_from_env
+from .auth import SCOPE_LEVELS
+from .config import (
+    DEFAULT_DB_PATH,
+    ConfigError,
+    Settings,
+    busy_timeout_from_env,
+    database_url_from_env,
+    journal_mode_from_env,
+)
 from .logs import LOG_FORMATS, LOG_LEVELS
 from .providers import PROVIDERS
 from .rules import event_type
 from .samples import SampleError, build_sample
+from .storage import Storage
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -158,6 +167,14 @@ def build_parser() -> argparse.ArgumentParser:
     backup_parser = commands.add_parser("backup", help="back up a running SQLite database")
     backup_parser.add_argument("--from-sqlite", type=Path, required=True, help="source SQLite database")
     backup_parser.add_argument("--to", type=Path, required=True, help="new backup file")
+    token_parser = commands.add_parser("token", help="manage API tokens in the configured database")
+    token_parser.add_argument("--db", help="SQLite database file (default: HOOKSCOPE_DB)")
+    token_commands = token_parser.add_subparsers(dest="token_command", required=True)
+    create_token = token_commands.add_parser("create", help="create a token and print its credential once")
+    create_token.add_argument("--scope", choices=tuple(SCOPE_LEVELS), default="read")
+    token_commands.add_parser("list", help="list token metadata")
+    revoke_token = token_commands.add_parser("revoke", help="revoke a token by ID")
+    revoke_token.add_argument("token_id", help="ID returned by token create or list")
     return parser
 
 
@@ -518,6 +535,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "import": import_events,
         "migrate": migrate_database,
         "backup": backup_database,
+        "token": manage_tokens,
     }
     return handlers.get(args.command, serve)(args)
 
@@ -629,3 +647,64 @@ def backup_database(args: argparse.Namespace) -> int:
         return 2
     print(f"Backed up SQLite database to {args.to}")
     return 0
+
+
+def _token_operation(store: Storage, args: argparse.Namespace) -> int:
+    if args.token_command == "create":
+        token_id, credential = store.create_api_token(scope=args.scope)
+        print(json.dumps({"token_id": token_id, "scope": args.scope, "token": credential}))
+    elif args.token_command == "list":
+        print(json.dumps([asdict(entry) for entry in store.list_api_tokens()]))
+    elif not store.revoke_api_token(args.token_id):
+        print("hookscope: token ID is unknown or already revoked", file=sys.stderr)
+        return 1
+    else:
+        print("Token revoked")
+    return 0
+
+
+def manage_tokens(args: argparse.Namespace) -> int:
+    try:
+        database_url = database_url_from_env(os.environ)
+        if args.db is not None and database_url is not None:
+            print("hookscope: use either --db or HOOKSCOPE_DATABASE_URL", file=sys.stderr)
+            return 2
+        if database_url is not None:
+            return _postgres_token_operation(database_url, args)
+
+        from .store import EventStore
+
+        path = args.db or os.environ.get("HOOKSCOPE_DB", "").strip() or DEFAULT_DB_PATH
+        store = EventStore(
+            path,
+            journal_mode=journal_mode_from_env(os.environ),
+            busy_timeout_ms=busy_timeout_from_env(os.environ),
+        )
+        return _token_operation(store, args)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error):
+        print(
+            "hookscope: token operation failed. Check the configured database, permissions and schema.",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def _postgres_token_operation(database_url: str, args: argparse.Namespace) -> int:
+    try:
+        from psycopg import Error
+        from psycopg_pool import PoolTimeout
+    except ImportError:
+        print("hookscope: PostgreSQL support requires installing hookscope[postgres]", file=sys.stderr)
+        return 2
+
+    from .postgres import PostgresStore, postgres_pool
+
+    try:
+        with postgres_pool(database_url) as pool:
+            return _token_operation(PostgresStore(pool), args)
+    except (Error, PoolTimeout):
+        print(
+            "hookscope: token operation failed. Check PostgreSQL connectivity and permissions.",
+            file=sys.stderr,
+        )
+        return 2

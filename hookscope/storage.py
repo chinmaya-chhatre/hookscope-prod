@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Literal, Protocol, TypedDict, runtime_checkable
 
-from .api_tokens import ApiToken
+from .api_tokens import ApiToken, ApiTokenSummary
 
 RuleDefinition = dict[str, object]
 ResendResult = int | Literal["event_not_found", "forward_not_found", "delivery_in_progress"]
@@ -82,6 +82,10 @@ class Storage(Protocol):
 
     def active_api_token(self, token: str) -> ApiToken | None:
         """Resolve the ID and scope of an active credential."""
+        ...
+
+    def list_api_tokens(self) -> list[ApiTokenSummary]:
+        """List token metadata, including revoked entries, without credentials or digests."""
         ...
 
     def revoke_api_token(self, token_id: str) -> bool:

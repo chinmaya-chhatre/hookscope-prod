@@ -514,7 +514,8 @@ are authenticated by their signatures) and so do `/healthz` and `/readyz` (load 
 - Scripts can send `Authorization: Bearer <password>` or `curl -u anyone:<password>`.
 - Comparison is constant-time; unauthenticated requests get `401` with a `WWW-Authenticate`
   challenge. Use a long random password and serve over HTTPS (Fly.io and Render do).
-- API tokens created with the storage API can be sent as `Authorization: Bearer <token>`.
+- Create API tokens with [`hookscope token`](docs/cli-token.md) and send them as
+  `Authorization: Bearer <token>`.
   `read` allows event inspection, provider listing and metrics. `replay` adds replay and resend.
   `admin` adds purge, provider testing, rule configuration and previews. These scopes are
   cumulative and apply to the API. The dashboard and API documentation use the password when

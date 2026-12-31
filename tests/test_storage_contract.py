@@ -295,6 +295,10 @@ def test_api_token_creation_lookup_and_revocation(storage: Storage):
     assert token != other_token
     assert storage.active_api_token_id(token) == token_id
     assert storage.active_api_token_id(other_token) == other_id
+    assert {entry.token_id: (entry.scope, entry.revoked) for entry in storage.list_api_tokens()} == {
+        token_id: ("read", False),
+        other_id: ("replay", False),
+    }
     assert storage.active_api_token(token).scope == "read"
     assert storage.active_api_token(other_token).scope == "replay"
     assert storage.active_api_token_id(token_id) is None
@@ -303,6 +307,10 @@ def test_api_token_creation_lookup_and_revocation(storage: Storage):
     assert storage.revoke_api_token(token) is False
     assert storage.revoke_api_token(token_id) is True
     assert storage.revoke_api_token(token_id) is False
+    assert {entry.token_id: entry.revoked for entry in storage.list_api_tokens()} == {
+        token_id: True,
+        other_id: False,
+    }
     assert storage.active_api_token(token) is None
     assert storage.active_api_token_id(token) is None
     assert storage.active_api_token_id(other_token) == other_id
