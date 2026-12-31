@@ -3,6 +3,7 @@
   <h1>HookScope</h1>
   <p class="muted">Send webhooks to <code>/hooks/&lt;source&gt;</code>. Secrets configured for:
     {{ configured | join(", ") if configured else "none" }}</p>
+  {% if not request.state.dashboard_read_only %}
   <details class="sendtest">
     <summary>Send a test event</summary>
     <form class="sendtest-form">
@@ -15,6 +16,7 @@
       <p class="sendtest-note muted" role="status">{% if configured %}A correctly signed sample, sent through the normal pipeline with the provider's secret: stored, verified, and passed to any matching forwarding rule.{% else %}Set a <code>HOOKSCOPE_SECRET_&lt;SOURCE&gt;</code> variable first: a test event is signed with it.{% endif %}</p>
     </form>
   </details>
+  {% endif %}
   <nav>
     <a href="/?{{ filters | urlencode }}" class="{{ 'active' if not active }}">all</a>
     {% for s in sources %}<a href="/?{{ dict(filters, source=s) | urlencode }}" class="{{ 'active' if active == s }}">{{ s }}</a>{% endfor %}
@@ -53,8 +55,12 @@
         <td class="fwd-err">{% if d.status_code is none %}{{ d.error or "no response" }}{% else %}HTTP {{ d.status_code }}{% endif %}</td>
         <td>{{ d.attempt }}</td>
         <td class="muted">{{ d.forwarded_at }}</td>
-        <td>{% if d.resendable %}<button type="button" class="resend">Re-send</button>
-          <span class="dead-result" role="status"></span>{% else %}<span class="muted">rule removed</span>{% endif %}</td>
+        <td>
+          {% if not request.state.dashboard_read_only %}
+          {% if d.resendable %}<button type="button" class="resend">Re-send</button>
+          <span class="dead-result" role="status"></span>{% else %}<span class="muted">rule removed</span>{% endif %}
+          {% endif %}
+        </td>
       </tr>
       {% endfor %}
     </table>
@@ -63,7 +69,7 @@
   {% if not events and (filters or active) and not filter_error %}
     <p class="muted">No events match these filters.</p>
   {% elif not events and not filter_error %}
-    <p class="muted">No events yet. Use <strong>Send a test event</strong> above, or run <code>python -m hookscope send &lt;provider&gt;</code>.</p>
+    <p class="muted">No events yet.{% if not request.state.dashboard_read_only %} Use <strong>Send a test event</strong> above, or run <code>python -m hookscope send &lt;provider&gt;</code>.{% endif %}</p>
   {% endif %}
   {% for e in events %}
   {% include "_event.html" %}

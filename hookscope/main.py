@@ -121,7 +121,8 @@ API_DESCRIPTION = (
     "generic HMAC senders; verifies their signatures; stores every delivery; and forwards, "
     "retries and replays them. `/hooks/*`, `/healthz` and `/readyz` are always public. When "
     "`HOOKSCOPE_ADMIN_PASSWORD` is set, everything else, this page included, needs HTTP Basic "
-    "(any username) or `Authorization: Bearer <password>`."
+    "(any username) or `Authorization: Bearer <password>`. The optional dashboard viewer "
+    "password can also authenticate read-scoped requests."
 )
 OPENAPI_TAGS = [
     {"name": "webhooks", "description": "Where providers send events. Authenticated by signature."},
@@ -171,6 +172,10 @@ def create_app(
 ) -> FastAPI:
     # Explicit arguments (used by tests and embedding) win over the environment.
     settings = Settings.from_env()
+    password = settings.admin_password if admin_password is None else admin_password or None
+    read_password = settings.dashboard_read_password
+    if read_password and (not password or read_password == password):
+        raise ValueError("HOOKSCOPE_DASHBOARD_READ_PASSWORD requires a different admin password")
     logs.configure(settings.log_format, settings.log_level)
     database_url = settings.database_url if store is None else None
     if store is None and database_url is None:
@@ -425,8 +430,6 @@ def create_app(
         settings.max_header_bytes if max_header_bytes is None else max_header_bytes,
     )
 
-    password = settings.admin_password if admin_password is None else admin_password or None
-
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
         if auth.is_public(request.url.path):
@@ -436,25 +439,37 @@ def create_app(
         if password and auth.is_authorized(authorization, password):
             return await call_next(request)
 
+        dashboard_read_only = bool(read_password and auth.is_authorized(authorization, read_password))
         token = auth.api_token_from_header(authorization)
-        if token is not None:
+        active = None
+        if token and not dashboard_read_only:
             active = await run_in_threadpool(store.active_api_token, token)
-            if active is not None:
-                # Match the router's order and method. Unclassified routes never grant token access.
-                required = None
-                for route in app.router.routes:
-                    match, _ = route.matches(request.scope)
-                    if match == Match.FULL:
-                        if isinstance(route, APIRoute):
-                            required = (route.openapi_extra or {}).get(auth.SCOPE_EXTENSION)
-                        break
-                if not auth.scope_allows(active.scope, required):
-                    return errors.error_response(
-                        request, 403, "insufficient_scope", "API token does not allow this operation"
-                    )
+        if dashboard_read_only or active is not None:
+            # Use the same route and method matching as the router. Routes without a scope
+            # or an explicit dashboard read marker grant neither credential access.
+            access = {}
+            for route in app.router.routes:
+                match, _ = route.matches(request.scope)
+                if match == Match.FULL:
+                    if isinstance(route, APIRoute):
+                        access = route.openapi_extra or {}
+                    break
+            required = access.get(auth.SCOPE_EXTENSION)
+            allowed = False
+            if dashboard_read_only:
+                allowed = access.get(auth.DASHBOARD_READ_EXTENSION) or auth.scope_allows("read", required)
+                request.state.dashboard_read_only = True
+            elif active is not None:
+                allowed = auth.scope_allows(active.scope, required)
                 request.state.api_token_id = active.token_id
-                return await call_next(request)
-        elif not password:
+            if not allowed:
+                return errors.error_response(
+                    request, 403, "insufficient_scope",
+                    "Read-only dashboard access does not allow this operation"
+                    if dashboard_read_only else "API token does not allow this operation",
+                )
+            return await call_next(request)
+        if token is None and not password:
             return await call_next(request)
 
         return errors.error_response(
@@ -1241,6 +1256,7 @@ def create_app(
         "/",
         tags=["dashboard"],
         summary="Dashboard",
+        openapi_extra={auth.DASHBOARD_READ_EXTENSION: True},
         response_class=HTMLResponse,
     )
     def dashboard(
@@ -1292,7 +1308,10 @@ def create_app(
                 "configured": sorted(secrets),
                 "dead_letters": dead_letters(),
                 # Rule mappings let the preview form start from a rule's transform and tweak it.
-                "transform_rules": {rule.name: rule.transform for rule in rules if rule.transform},
+                "transform_rules": (
+                    {} if getattr(request.state, "dashboard_read_only", False)
+                    else {rule.name: rule.transform for rule in rules if rule.transform}
+                ),
             },
         )
 
@@ -1300,6 +1319,7 @@ def create_app(
         "/events/{event_id}",
         tags=["dashboard"],
         summary="Event detail page",
+        openapi_extra={auth.DASHBOARD_READ_EXTENSION: True},
         response_class=HTMLResponse,
         responses={404: {"description": "No such event (an HTML page).", "content": {"text/html": {}}}},
     )
@@ -1313,7 +1333,10 @@ def create_app(
             "event.html",
             {
                 "event": event,
-                "transform_rules": {rule.name: rule.transform for rule in rules if rule.transform},
+                "transform_rules": (
+                    {} if getattr(request.state, "dashboard_read_only", False)
+                    else {rule.name: rule.transform for rule in rules if rule.transform}
+                ),
             },
             status_code=200 if event else 404,
         )

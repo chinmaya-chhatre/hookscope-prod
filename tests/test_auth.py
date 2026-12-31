@@ -193,3 +193,57 @@ def test_password_with_token_prefix_still_grants_admin_access(tmp_path):
     password = "hs_admin_password"
     with TestClient(create_app(store=store, secrets={}, admin_password=password)) as client:
         assert client.get("/", headers=_bearer(password)).status_code == 200
+
+
+def test_dashboard_viewer_can_inspect_events_without_admin_controls(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOOKSCOPE_DASHBOARD_READ_PASSWORD", "viewer-only")
+    store = EventStore(str(tmp_path / "viewer.db"))
+    event_id = store.add("generic", {}, '{"message": "example payload"}', "valid", "")
+    viewer = _basic("viewer", "viewer-only")
+    app = create_app(store=store, secrets={}, admin_password=PASSWORD)
+
+    with TestClient(app) as client:
+        for path in ("/", f"/events/{event_id}"):
+            response = client.get(path, headers=viewer)
+            assert response.status_code == 200
+            assert "Read-only access" in response.text
+            assert "example payload" in response.text
+            assert "Copy as curl" in response.text
+            assert '<form class="replay"' not in response.text
+            assert '<form class="preview"' not in response.text
+            assert '<form class="sendtest-form"' not in response.text
+            assert 'href="/rules"' not in response.text
+
+        assert client.get(f"/api/events/{event_id}/curl", headers=viewer).status_code == 200
+        assert client.get("/rules", headers=viewer).status_code == 403
+        assert client.get("/", headers=_basic("admin", "wrong")).status_code == 401
+        assert '<form class="replay"' in client.get("/", headers=_basic("admin", PASSWORD)).text
+        assert client.get("/api/events", headers=_bearer("viewer-only")).status_code == 200
+
+
+def test_dashboard_viewer_cannot_replay_or_purge(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOOKSCOPE_DASHBOARD_READ_PASSWORD", "viewer-only")
+    store = EventStore(str(tmp_path / "viewer-writes.db"))
+    event_id = store.add("generic", {}, "{}", "valid", "")
+    recorder = Recorder()
+    with httpx.Client(transport=httpx.MockTransport(recorder)) as outbound:
+        app = create_app(store=store, secrets={}, admin_password=PASSWORD, http_client=outbound)
+        with TestClient(app, headers=_basic("viewer", "viewer-only")) as client:
+            for path, payload in (
+                (f"/api/events/{event_id}/replay", {"target_url": "https://example.test/target"}),
+                (f"/api/events/{event_id}/forwards/missing/resend", {}),
+                ("/api/purge", {"keep_last": 0}),
+                ("/api/rules", {}),
+            ):
+                response = client.post(path, json=payload)
+                assert response.status_code == 403
+    assert recorder.requests == []
+    assert store.count() == 1
+
+
+@pytest.mark.parametrize("admin_password", ["", "viewer-only"])
+def test_dashboard_viewer_requires_separate_admin_password(tmp_path, monkeypatch, admin_password):
+    monkeypatch.setenv("HOOKSCOPE_DASHBOARD_READ_PASSWORD", "viewer-only")
+    store = EventStore(str(tmp_path / "viewer-settings.db"))
+    with pytest.raises(ValueError, match="requires a different admin password"):
+        create_app(store=store, secrets={}, admin_password=admin_password)

@@ -98,7 +98,11 @@
 <main>
 <nav class="primary-nav" aria-label="Dashboard views">
   <a href="/" class="{{ 'active' if request.url.path != '/rules' }}"{% if request.url.path != '/rules' %} aria-current="page"{% endif %}>Events</a>
+  {% if request.state.dashboard_read_only %}
+  <span class="muted">Read-only access</span>
+  {% else %}
   <a href="/rules" class="{{ 'active' if request.url.path == '/rules' }}"{% if request.url.path == '/rules' %} aria-current="page"{% endif %}>Rules</a>
+  {% endif %}
 </nav>
 {% block content %}{% endblock %}
 </main>

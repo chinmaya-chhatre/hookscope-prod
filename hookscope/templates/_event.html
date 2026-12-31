@@ -22,6 +22,7 @@
       <p class="muted">Cause: <code>{{ e.diagnosis.cause }}</code></p>
     </section>
     {% endif %}
+    {% if not request.state.dashboard_read_only %}
     <section class="rule-preview" aria-label="Rule preview for event {{ e.id }}">
       <h2>Rule match preview</h2>
       <p class="muted">Current rules evaluated against this capture. No requests are sent.</p>
@@ -43,6 +44,7 @@
       <p class="rule-dry-run-note" role="status" aria-live="polite"></p>
       <pre class="rule-dry-run-output" hidden></pre>
     </form>
+    {% endif %}
     {% endif %}
     <pre>{{ e.pretty_body }}</pre>
     <pre>{% for k, v in e.headers.items() %}{{ k }}: {{ v }}
@@ -74,6 +76,7 @@
       <span class="curl-note" role="status"></span>
       <pre class="curl-output" hidden></pre>
     </div>
+    {% if not request.state.dashboard_read_only %}
     <form class="replay" data-event-id="{{ e.id }}">
       <input type="url" name="target_url" placeholder="http://localhost:3000/webhooks" required
              aria-label="Replay target URL for event {{ e.id }}">
@@ -91,4 +94,5 @@
       <p class="preview-note" role="status"></p>
       <pre class="preview-output" hidden></pre>
     </form>
+    {% endif %}
   </details>
