@@ -6,9 +6,9 @@ their signatures) and ``/healthz`` / ``/readyz`` (load balancer and orchestrator
 Without it, everything is open, as before, which suits local use but not a public deployment:
 the API can replay events to arbitrary URLs and delete stored data.
 
-Credentials are HTTP Basic (any username, the password above), so browsers show a login
-prompt and the dashboard's own requests carry them, or ``Authorization: Bearer <password>``
-for scripts. Responses to unauthenticated requests are 401 with a ``WWW-Authenticate``
+Browsers can sign in at ``/login`` to use a signed session cookie. Scripts can use
+HTTP Basic (any username) or ``Authorization: Bearer <password>``. Unauthenticated
+requests get 401 with a ``WWW-Authenticate``
 challenge. Scoped bearer tokens can authenticate API requests. The optional dashboard
 viewer password grants only read access.
 """
@@ -19,6 +19,8 @@ import base64
 import binascii
 import hmac
 from collections.abc import Mapping
+
+from .dashboard_session import DashboardRole
 
 PUBLIC_PREFIXES = ("/hooks/",)
 PUBLIC_PATHS = frozenset({"/healthz", "/readyz"})
@@ -60,6 +62,15 @@ def _supplied_password(authorization: str | None) -> str | None:
             return None
         # Basic credentials are "user:password"; the username is ignored.
         return decoded.partition(":")[2]
+    return None
+
+
+def password_role(supplied: str, password: str | None, read_password: str | None) -> DashboardRole | None:
+    raw = supplied.encode()
+    if password and hmac.compare_digest(raw, password.encode()):
+        return "admin"
+    if read_password and hmac.compare_digest(raw, read_password.encode()):
+        return "read"
     return None
 
 

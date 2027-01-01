@@ -13,13 +13,13 @@ from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
 from fastapi import BackgroundTasks, Body, FastAPI, Query, Request
 from fastapi import Path as PathParam
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
@@ -29,6 +29,7 @@ from . import __version__, auth, errors, logs, metrics, request_id
 from .circuit import CircuitBreaker
 from .config import Settings
 from .curl import build_curl, redacted_headers
+from .dashboard_session import COOKIE_NAME, SESSION_MAX_AGE_SECONDS, DashboardSessions
 from .diagnostics import Delivery, diagnose
 from .errors import ApiError
 from .limits import ForwardLimits
@@ -120,9 +121,8 @@ API_DESCRIPTION = (
     "Receives webhooks from GitHub, Stripe, Shopify, Slack, Twilio, Svix-style senders and "
     "generic HMAC senders; verifies their signatures; stores every delivery; and forwards, "
     "retries and replays them. `/hooks/*`, `/healthz` and `/readyz` are always public. When "
-    "`HOOKSCOPE_ADMIN_PASSWORD` is set, everything else, this page included, needs HTTP Basic "
-    "(any username) or `Authorization: Bearer <password>`. The optional dashboard viewer "
-    "password can also authenticate read-scoped requests."
+    "`HOOKSCOPE_ADMIN_PASSWORD` is set, protected routes require credentials. Browsers can use "
+    "`/login`. Scripts can use HTTP Basic or `Authorization: Bearer <password>` or a scoped token."
 )
 OPENAPI_TAGS = [
     {"name": "webhooks", "description": "Where providers send events. Authenticated by signature."},
@@ -176,6 +176,7 @@ def create_app(
     read_password = settings.dashboard_read_password
     if read_password and (not password or read_password == password):
         raise ValueError("HOOKSCOPE_DASHBOARD_READ_PASSWORD requires a different admin password")
+    sessions = DashboardSessions(settings.session_secret, password, read_password) if password else None
     logs.configure(settings.log_format, settings.log_level)
     database_url = settings.database_url if store is None else None
     if store is None and database_url is None:
@@ -430,16 +431,30 @@ def create_app(
         settings.max_header_bytes if max_header_bytes is None else max_header_bytes,
     )
 
+    def same_origin(request: Request) -> bool:
+        return request.headers.get("origin") == f"{request.url.scheme}://{request.url.netloc}"
+
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
-        if auth.is_public(request.url.path):
+        path = request.url.path
+        if auth.is_public(path) or path == "/login":
             return await call_next(request)
 
         authorization = request.headers.get("authorization")
         if password and auth.is_authorized(authorization, password):
             return await call_next(request)
 
-        dashboard_read_only = bool(read_password and auth.is_authorized(authorization, read_password))
+        role = sessions.role(request.cookies.get(COOKIE_NAME)) if sessions and authorization is None else None
+        if role is not None:
+            if request.method not in {"GET", "HEAD", "OPTIONS"} and not same_origin(request):
+                return errors.error_response(request, 403, "origin_required", "Same-origin request required")
+            request.state.dashboard_session = True
+            if role == "admin":
+                return await call_next(request)
+
+        dashboard_read_only = role == "read" or bool(
+            read_password and auth.is_authorized(authorization, read_password)
+        )
         token = auth.api_token_from_header(authorization)
         active = None
         if token and not dashboard_read_only:
@@ -472,6 +487,13 @@ def create_app(
         if token is None and not password:
             return await call_next(request)
 
+        if (
+            sessions and authorization is None and request.method == "GET"
+            and (path in {"/", "/rules"} or path.startswith("/events/"))
+            and "text/html" in request.headers.get("accept", "")
+        ):
+            return RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+
         return errors.error_response(
             request,
             401,
@@ -479,6 +501,42 @@ def create_app(
             "authentication required",
             headers={"WWW-Authenticate": 'Basic realm="HookScope", charset="UTF-8"'},
         )
+
+    def login_page(request: Request, *, error: str = "", status_code: int = 200) -> HTMLResponse:
+        return TEMPLATES.TemplateResponse(
+            request, "login.html", {"error": error}, status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/login", include_in_schema=False)
+    def show_login(request: Request) -> HTMLResponse:
+        if sessions is None:
+            raise ApiError(404, "login_disabled", "dashboard login is disabled")
+        return login_page(request)
+
+    @app.post("/login", include_in_schema=False)
+    async def sign_in(request: Request) -> Response:
+        if sessions is None:
+            raise ApiError(404, "login_disabled", "dashboard login is disabled")
+        if not same_origin(request):
+            return login_page(request, error="Open the sign-in page and try again.", status_code=403)
+        if request.headers.get("content-type", "").split(";", 1)[0] != "application/x-www-form-urlencoded":
+            return login_page(request, error="Unsupported sign-in form.", status_code=415)
+        try:
+            body = await read_body_limited(request, 16384)
+            fields = parse_qs(body.decode(), max_num_fields=4, encoding="utf-8", errors="strict")
+        except (BodyTooLargeError, ValueError):
+            return login_page(request, error="Invalid sign-in form.", status_code=400)
+        supplied = fields.get("password", [""])[0]
+        role = auth.password_role(supplied, password, read_password)
+        if role is None:
+            return login_page(request, error="Incorrect password.", status_code=401)
+        response = RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+        response.set_cookie(
+            COOKIE_NAME, sessions.issue(role), max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=True, secure=request.url.scheme == "https", samesite="lax",
+        )
+        return response
 
     @app.middleware("http")
     async def assign_request_id(request: Request, call_next):
@@ -963,6 +1021,8 @@ def create_app(
         token_id = getattr(request.state, "api_token_id", None)
         if token_id is not None:
             return f"api_token:{token_id}"
+        if getattr(request.state, "dashboard_session", False):
+            return "admin_session"
         # Basic usernames are not identities: any username authenticates today.
         if not password:
             return "anonymous"

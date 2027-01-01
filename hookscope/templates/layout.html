@@ -96,6 +96,7 @@
 </head>
 <body>
 <main>
+{% block navigation %}
 <nav class="primary-nav" aria-label="Dashboard views">
   <a href="/" class="{{ 'active' if request.url.path != '/rules' }}"{% if request.url.path != '/rules' %} aria-current="page"{% endif %}>Events</a>
   {% if request.state.dashboard_read_only %}
@@ -104,9 +105,10 @@
   <a href="/rules" class="{{ 'active' if request.url.path == '/rules' }}"{% if request.url.path == '/rules' %} aria-current="page"{% endif %}>Rules</a>
   {% endif %}
 </nav>
+{% endblock %}
 {% block content %}{% endblock %}
 </main>
-<script type="application/json" id="transform-rules">{{ transform_rules | tojson }}</script>
+<script type="application/json" id="transform-rules">{{ transform_rules | default({}) | tojson }}</script>
 <script>
   const TARGET_KEY = "hookscope.replayTarget";
   const remembered = (() => { try { return localStorage.getItem(TARGET_KEY) || ""; } catch { return ""; } })();

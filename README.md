@@ -482,6 +482,7 @@ values stop the app with one error that lists every problem, not just the first.
 | `HOOKSCOPE_MAX_HEADER_BYTES` | Most total header bytes accepted on `/hooks/*` (more gets `431`) | `32768` |
 | `HOOKSCOPE_ADMIN_PASSWORD` | Admin password for the dashboard, JSON API and `/metrics` | unset (open) |
 | `HOOKSCOPE_DASHBOARD_READ_PASSWORD` | Optional password for event inspection and read-scoped API routes | unset |
+| `HOOKSCOPE_SESSION_SECRET` | Shared signing key for dashboard sessions across workers and restarts | random per process |
 | `HOOKSCOPE_SECRET_SVIX` | Svix / Standard Webhooks endpoint secret (`whsec_...`) | unset |
 | `HOOKSCOPE_SECRET_GENERIC` | Shared secret for `X-Signature` | unset |
 | `HOOKSCOPE_RULES` | Path to a JSON file of forwarding rules | unset (no forwarding) |
@@ -511,7 +512,11 @@ a network, set `HOOKSCOPE_ADMIN_PASSWORD`: the dashboard, `/api/*` (including re
 purge) and `/metrics` then require credentials, while `/hooks/*` stays public (providers
 are authenticated by their signatures) and so do `/healthz` and `/readyz` (load balancer and orchestrator checks).
 
-- Browsers get a login prompt (HTTP Basic: any username, the password above).
+- Browsers open the dashboard sign-in page at `/login` when password protection is enabled.
+  Sign in with the admin or read-only password. The signed session cookie expires after eight hours.
+  Set a long random `HOOKSCOPE_SESSION_SECRET` shared by all workers to keep sessions valid
+  across restarts and requests to different workers. Serve the dashboard over HTTPS and configure
+  trusted proxy headers when terminating TLS at a proxy.
 - Scripts can send `Authorization: Bearer <password>` or `curl -u anyone:<password>`.
 - To give someone read-only dashboard access, set `HOOKSCOPE_DASHBOARD_READ_PASSWORD`
   to a different password from `HOOKSCOPE_ADMIN_PASSWORD`, then share only the read-only password.
@@ -524,8 +529,8 @@ are authenticated by their signatures) and so do `/healthz` and `/readyz` (load 
   `Authorization: Bearer <token>`.
   `read` allows event inspection, provider listing and metrics. `replay` adds replay and resend.
   `admin` adds purge, provider testing, rule configuration and previews. These scopes are
-  cumulative and apply to the API. The dashboard uses Basic credentials in the browser.
-  API documentation requires the admin password when protection is enabled. Existing API tokens upgrade to `read`.
+  cumulative and apply to the API. API documentation requires admin access when protection is enabled.
+  Existing API tokens upgrade to `read`.
 - Unknown or revoked API tokens receive `401`. A valid token without the required scope
   receives `403`. Keep password protection enabled on network deployments to require
   credentials for protected routes.

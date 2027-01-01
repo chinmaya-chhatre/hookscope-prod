@@ -146,6 +146,7 @@ class Settings:
     delivery_max_age_seconds: int = DEFAULT_DELIVERY_MAX_AGE_SECONDS
     database_url: str | None = field(default=None, repr=False)
     dashboard_read_password: str | None = field(default=None, repr=False)
+    session_secret: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -187,6 +188,7 @@ class Settings:
             secrets=secrets_from_env(env),
             admin_password=auth.password_from_env(env),
             dashboard_read_password=env.get("HOOKSCOPE_DASHBOARD_READ_PASSWORD", "").strip() or None,
+            session_secret=env.get("HOOKSCOPE_SESSION_SECRET", "").strip() or None,
             database_url=attempt(lambda: database_url_from_env(env), None),
         )
         if errors:
